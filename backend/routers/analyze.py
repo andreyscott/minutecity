@@ -1,0 +1,210 @@
+"""Router: /analyze — 15-minute walkability analysis endpoint."""
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field, field_validator
+
+from services.osm_service import fetch_osm_data
+from services.accessibility import compute_accessibility
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Request / Response schemas
+# ---------------------------------------------------------------------------
+
+SUPPORTED_AMENITIES = {
+    "hospital": "Hospitals",
+    "school": "Schools",
+    "pharmacy": "Pharmacies",
+    "supermarket": "Supermarkets",
+    "park": "Parks",
+    "library": "Libraries",
+}
+
+
+class AnalyzeRequest(BaseModel):
+    """Request body for the /analyze endpoint."""
+
+    bbox: list[float] = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="Bounding box as [minLon, minLat, maxLon, maxLat]",
+        examples=[[-0.1276, 51.5074, -0.0776, 51.5274]],
+    )
+    amenity: str = Field(
+        ...,
+        description=(
+            f"Amenity type. One of: {', '.join(SUPPORTED_AMENITIES.keys())}"
+        ),
+        examples=["hospital"],
+    )
+    walking_speed_kmh: float = Field(
+        default=5.0,
+        ge=1.0,
+        le=15.0,
+        description="Walking speed in km/h (default: 5.0)",
+    )
+    walk_minutes: int = Field(
+        default=15,
+        ge=5,
+        le=30,
+        description="Isochrone walk time in minutes (default: 15)",
+    )
+
+    @field_validator("bbox")
+    @classmethod
+    def validate_bbox(cls, v: list[float]) -> list[float]:
+        min_lon, min_lat, max_lon, max_lat = v
+        if not (-180 <= min_lon <= 180 and -180 <= max_lon <= 180):
+            raise ValueError("Longitude must be between -180 and 180")
+        if not (-90 <= min_lat <= 90 and -90 <= max_lat <= 90):
+            raise ValueError("Latitude must be between -90 and 90")
+        if min_lon >= max_lon:
+            raise ValueError("minLon must be less than maxLon")
+        if min_lat >= max_lat:
+            raise ValueError("minLat must be less than maxLat")
+        # Prevent excessively large bounding boxes (performance guard)
+        lon_span = max_lon - min_lon
+        lat_span = max_lat - min_lat
+        if lon_span > 0.5 or lat_span > 0.5:
+            raise ValueError(
+                "Bounding box is too large. Maximum span is 0.5 degrees "
+                "(~55 km). Please select a smaller area."
+            )
+        return v
+
+    @field_validator("amenity")
+    @classmethod
+    def validate_amenity(cls, v: str) -> str:
+        v = v.lower().strip()
+        if v not in SUPPORTED_AMENITIES:
+            raise ValueError(
+                f"Unsupported amenity '{v}'. "
+                f"Choose from: {', '.join(SUPPORTED_AMENITIES.keys())}"
+            )
+        return v
+
+
+class AnalysisSummary(BaseModel):
+    total_residential_buildings: int
+    covered_buildings: int
+    coverage_pct: float
+    amenity_count: int
+    amenity_type: str
+    amenity_label: str
+    walk_minutes: int
+    walking_speed_kmh: float
+
+
+class AnalyzeResponse(BaseModel):
+    score: float = Field(..., description="Accessibility score 0–100")
+    grade: str = Field(..., description="Letter grade A–F")
+    summary: AnalysisSummary
+    isochrone_geojson: dict[str, Any]
+    amenity_geojson: dict[str, Any]
+    residential_geojson: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Endpoint
+# ---------------------------------------------------------------------------
+
+
+def _score_to_grade(score: float) -> str:
+    if score >= 90:
+        return "A"
+    elif score >= 80:
+        return "B"
+    elif score >= 70:
+        return "C"
+    elif score >= 60:
+        return "D"
+    else:
+        return "F"
+
+
+@router.post(
+    "",
+    response_model=AnalyzeResponse,
+    summary="Analyze 15-minute walkability",
+    description=(
+        "Given a bounding box and amenity type, fetches live OpenStreetMap data, "
+        "computes 15-minute walking isochrones from each amenity, and returns "
+        "an accessibility score representing the percentage of residential buildings "
+        "within walking distance."
+    ),
+)
+async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
+    """Main analysis endpoint."""
+    min_lon, min_lat, max_lon, max_lat = request.bbox
+    logger.info(
+        "Analysis request: amenity=%s bbox=[%.4f,%.4f,%.4f,%.4f] "
+        "walk_minutes=%d speed=%.1f",
+        request.amenity,
+        min_lon,
+        min_lat,
+        max_lon,
+        max_lat,
+        request.walk_minutes,
+        request.walking_speed_kmh,
+    )
+
+    try:
+        # Step 1: Fetch OSM data
+        osm_data = await fetch_osm_data(
+            bbox=(min_lon, min_lat, max_lon, max_lat),
+            amenity=request.amenity,
+        )
+
+        # Step 2: Compute accessibility
+        result = await compute_accessibility(
+            osm_data=osm_data,
+            amenity=request.amenity,
+            walking_speed_kmh=request.walking_speed_kmh,
+            walk_minutes=request.walk_minutes,
+            bbox=(min_lon, min_lat, max_lon, max_lat),
+        )
+
+        score = round(result["coverage_pct"], 1)
+        grade = _score_to_grade(score)
+
+        return AnalyzeResponse(
+            score=score,
+            grade=grade,
+            summary=AnalysisSummary(
+                total_residential_buildings=result["total_residential"],
+                covered_buildings=result["covered_residential"],
+                coverage_pct=score,
+                amenity_count=result["amenity_count"],
+                amenity_type=request.amenity,
+                amenity_label=SUPPORTED_AMENITIES[request.amenity],
+                walk_minutes=request.walk_minutes,
+                walking_speed_kmh=request.walking_speed_kmh,
+            ),
+            isochrone_geojson=result["isochrone_geojson"],
+            amenity_geojson=result["amenity_geojson"],
+            residential_geojson=result["residential_geojson"],
+        )
+
+    except ValueError as exc:
+        logger.warning("Validation error: %s", exc)
+        raise HTTPException(status_code=422, detail=str(exc))
+    except TimeoutError as exc:
+        logger.error("Overpass API timeout: %s", exc)
+        raise HTTPException(
+            status_code=504,
+            detail="The OSM data server timed out. Please try a smaller bounding box or try again shortly.",
+        )
+    except Exception as exc:
+        logger.exception("Unexpected error during analysis")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Analysis failed: {str(exc)}",
+        )
