@@ -12,9 +12,9 @@ import { AlertTriangle, X } from "lucide-react";
 const MapView = dynamic(() => import("@/components/MapView"), { ssr: false });
 
 const LOADING_STEPS = [
-  "Connecting to OpenStreetMap…",
-  "Fetching road network for area…",
-  "Locating amenities on the map…",
+  "Reading local OpenStreetMap data (nigeria-260809.osm.pbf)…",
+  "Parsing road network for area — first run takes ~5 min…",
+  "Locating amenities in bounding box…",
   "Finding residential buildings…",
   "Computing 15-minute walk zones…",
   "Calculating coverage score…",

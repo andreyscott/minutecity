@@ -5,40 +5,48 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-/** Preset cities with bounding boxes [minLon, minLat, maxLon, maxLat] */
+/** Preset Nigerian cities — all covered by nigeria-260809.osm.pbf */
 export const PRESET_CITIES = [
   {
-    name: "London, UK",
-    bbox: [-0.1126, 51.5027, -0.0926, 51.5227] as [
-      number,
-      number,
-      number,
-      number
-    ],
-    center: [-0.1026, 51.5127] as [number, number],
-    zoom: 13,
-  },
-  {
-    name: "New York, USA",
-    bbox: [-74.025, 40.695, -73.925, 40.775] as [
-      number,
-      number,
-      number,
-      number
-    ],
-    center: [-73.975, 40.735] as [number, number],
-    zoom: 13,
-  },
-  {
-    name: "Lagos, Nigeria",
+    name: "Lagos Island",
     bbox: [3.355, 6.43, 3.455, 6.51] as [number, number, number, number],
     center: [3.405, 6.47] as [number, number],
     zoom: 13,
   },
   {
-    name: "Singapore",
-    bbox: [103.83, 1.295, 103.85, 1.315] as [number, number, number, number],
-    center: [103.84, 1.305] as [number, number],
+    name: "Lagos Mainland",
+    bbox: [3.34, 6.51, 3.44, 6.59] as [number, number, number, number],
+    center: [3.39, 6.55] as [number, number],
+    zoom: 13,
+  },
+  {
+    name: "Abuja (CBD)",
+    bbox: [7.46, 9.04, 7.55, 9.10] as [number, number, number, number],
+    center: [7.505, 9.07] as [number, number],
+    zoom: 13,
+  },
+  {
+    name: "Kano City",
+    bbox: [8.49, 11.99, 8.57, 12.06] as [number, number, number, number],
+    center: [8.53, 12.025] as [number, number],
+    zoom: 13,
+  },
+  {
+    name: "Port Harcourt",
+    bbox: [6.99, 4.77, 7.08, 4.85] as [number, number, number, number],
+    center: [7.035, 4.81] as [number, number],
+    zoom: 13,
+  },
+  {
+    name: "Ibadan (Centre)",
+    bbox: [3.87, 7.36, 3.96, 7.43] as [number, number, number, number],
+    center: [3.915, 7.395] as [number, number],
+    zoom: 13,
+  },
+  {
+    name: "Enugu",
+    bbox: [7.47, 6.41, 7.54, 6.47] as [number, number, number, number],
+    center: [7.505, 6.44] as [number, number],
     zoom: 13,
   },
 ] as const;

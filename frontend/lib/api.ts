@@ -1,9 +1,13 @@
 /**
  * Typed API client for the 15-Minute City backend.
+ *
+ * Improvements over the original:
+ *  - `ApiRequestError` carries the HTTP status code for programmatic handling.
+ *  - `fetchWithRetry` transparently retries 5xx responses with exponential back-off.
+ *  - `checkHealth` returns a boolean (network errors → false).
  */
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -42,32 +46,91 @@ export interface AnalyzeResponse {
   residential_geojson: GeoJSON.FeatureCollection;
 }
 
-export interface ApiError {
-  detail: string;
+// ─── Error class ──────────────────────────────────────────────────────────────
+
+/** Thrown when the API returns a non-2xx response. */
+export class ApiRequestError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly detail: string
+  ) {
+    super(detail);
+    this.name = "ApiRequestError";
+  }
+}
+
+// ─── Retry helper ─────────────────────────────────────────────────────────────
+
+const MAX_RETRIES = 2;
+const BASE_DELAY_MS = 500;
+
+/**
+ * Fetch a resource, retrying on 5xx responses with exponential back-off.
+ *
+ * @param url     - URL to fetch.
+ * @param init    - Standard `RequestInit` options.
+ * @param retries - Maximum number of retry attempts (default 2).
+ * @returns       Resolved `Response` on success.
+ * @throws        `ApiRequestError` after all retries are exhausted.
+ */
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  retries: number = MAX_RETRIES
+): Promise<Response> {
+  let delay = BASE_DELAY_MS;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const res = await fetch(url, init);
+
+    // 4xx errors are not retryable — surface immediately
+    if (res.ok || res.status < 500) {
+      return res;
+    }
+
+    if (attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay *= 2;
+    } else {
+      return res; // return the final failing response for the caller to handle
+    }
+  }
+
+  // TypeScript exhaustiveness — never reached
+  throw new ApiRequestError(0, "Unknown fetch error");
 }
 
 // ─── Client ───────────────────────────────────────────────────────────────────
 
-export async function analyzeCity(
-  req: AnalyzeRequest
-): Promise<AnalyzeResponse> {
-  const res = await fetch(`${API_BASE}/analyze`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(req),
-    signal: AbortSignal.timeout(180_000), // 3 min timeout
-  });
+/**
+ * Run a 15-minute city walkability analysis for the given bounding box.
+ *
+ * @throws `ApiRequestError` if the server returns a non-2xx status.
+ */
+export async function analyzeCity(req: AnalyzeRequest): Promise<AnalyzeResponse> {
+  const res = await fetchWithRetry(
+    `${API_BASE}/analyze`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+      signal: AbortSignal.timeout(600_000), // 10 min — first PBF parse can take ~5 min
+    }
+  );
 
   if (!res.ok) {
-    const err: ApiError = await res.json().catch(() => ({
-      detail: `HTTP ${res.status}: ${res.statusText}`,
-    }));
-    throw new Error(err.detail ?? "Analysis failed");
+    const body = await res.json().catch(() => ({ detail: `HTTP ${res.status}: ${res.statusText}` }));
+    throw new ApiRequestError(res.status, body.detail ?? "Analysis failed");
   }
 
-  return res.json();
+  return res.json() as Promise<AnalyzeResponse>;
 }
 
+/**
+ * Ping the backend health endpoint.
+ *
+ * @returns `true` if the backend is reachable and healthy, `false` otherwise.
+ */
 export async function checkHealth(): Promise<boolean> {
   try {
     const res = await fetch(`${API_BASE}/health`, {

@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from routers import analyze
+from services.osm_service import get_cache_info
 
 load_dotenv()
 
@@ -33,24 +34,18 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Configure OSMnx settings on startup."""
-    import osmnx as ox
-
-    cache_dir = os.getenv("OSMNX_CACHE_DIR", "./cache")
-    use_cache = os.getenv("OSMNX_USE_CACHE", "1") == "1"
-
-    ox.settings.use_cache = use_cache
-    ox.settings.cache_folder = cache_dir
-    ox.settings.log_console = False
-    ox.settings.timeout = int(os.getenv("OSMNX_TIMEOUT", "180"))
-
-    overpass_endpoint = os.getenv("OVERPASS_ENDPOINT")
-    if overpass_endpoint:
-        if overpass_endpoint.endswith("/interpreter"):
-            overpass_endpoint = overpass_endpoint[:-12]
-        ox.settings.overpass_url = overpass_endpoint
-
-    logger.info("OSMnx configured. cache=%s use_cache=%s endpoint=%s", cache_dir, use_cache, ox.settings.overpass_url)
+    """Verify local PBF data file is present on startup."""
+    pbf_path = os.getenv("PBF_FILE_PATH", "data/greater-london-latest.osm.pbf")
+    if os.path.exists(pbf_path):
+        size_mb = os.path.getsize(pbf_path) / (1024 * 1024)
+        logger.info("PBF data file found: %s (%.1f MB)", pbf_path, size_mb)
+    else:
+        logger.warning(
+            "PBF data file NOT found at '%s'. "
+            "Download a regional extract from https://download.geofabrik.de/ "
+            "and place it at the path configured by PBF_FILE_PATH.",
+            pbf_path,
+        )
     yield
     logger.info("Shutting down.")
 
@@ -101,6 +96,12 @@ app.include_router(analyze.router, prefix="/analyze", tags=["Analyze"])
 async def health():
     """Container health check endpoint."""
     return JSONResponse({"status": "ok"})
+
+
+@app.get("/cache-info", tags=["Health"])
+async def cache_info():
+    """Return the current state of the in-process PBF result cache."""
+    return JSONResponse(get_cache_info())
 
 
 @app.get("/", tags=["Health"])

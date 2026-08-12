@@ -1,12 +1,11 @@
 """
 Accessibility Service
 =====================
-Computes 15-minute walking isochrones using OSMnx network analysis,
-then calculates the percentage of residential buildings covered.
+Computes 15-minute walking isochrones from a NetworkX graph extracted
+from a local .osm.pbf file, then calculates residential building coverage.
 """
 
 import asyncio
-import json
 import logging
 from functools import partial
 from typing import Any
@@ -14,21 +13,26 @@ from typing import Any
 import geopandas as gpd
 import networkx as nx
 import numpy as np
-import osmnx as ox
-from shapely.geometry import MultiPolygon, Point, Polygon
+from scipy.spatial import KDTree
+from shapely.geometry import MultiPolygon, Point, Polygon, mapping
 from shapely.ops import unary_union
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Isochrone computation (synchronous — runs in thread pool)
+# Distance helpers
 # ---------------------------------------------------------------------------
 
 
 def _meters_from_speed_time(speed_kmh: float, minutes: int) -> float:
-    """Convert walking speed + time to distance in metres."""
+    """Convert walking speed and time into a distance in metres."""
     return (speed_kmh * 1000 / 60) * minutes
+
+
+# ---------------------------------------------------------------------------
+# Isochrone computation (synchronous — runs in thread pool)
+# ---------------------------------------------------------------------------
 
 
 def _compute_isochrone_polygon(
@@ -40,11 +44,17 @@ def _compute_isochrone_polygon(
     Compute a single isochrone polygon for one amenity location.
 
     Strategy:
-    1. Find all nodes within walk_distance_m of center_node using
-       ego_graph (subgraph of reachable nodes).
-    2. Extract the convex hull of those node positions.
+    1. Find all nodes within *walk_distance_m* of *center_node* using
+       ``nx.ego_graph`` (reachable sub-graph).
+    2. Return the convex hull of those node positions.
 
-    Returns None if the node has no reachable neighbours.
+    Args:
+        G: NetworkX street graph with node attributes ``x`` and ``y``.
+        center_node: Node ID of the nearest graph node to the amenity.
+        walk_distance_m: Maximum walking distance in metres.
+
+    Returns:
+        A Shapely ``Polygon`` or ``None`` if there are fewer than 3 reachable nodes.
     """
     try:
         subgraph = nx.ego_graph(
@@ -61,10 +71,36 @@ def _compute_isochrone_polygon(
             for _, data in subgraph.nodes(data=True)
         ]
         pts_gdf = gpd.GeoDataFrame(geometry=node_points, crs="EPSG:4326")
-        return pts_gdf.unary_union.convex_hull
+        return pts_gdf.union_all().convex_hull
     except Exception as exc:
         logger.debug("Isochrone failed for node %d: %s", center_node, exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# GeoJSON helpers
+# ---------------------------------------------------------------------------
+
+
+def _geometry_to_geojson(geom) -> dict:
+    """
+    Convert a Shapely geometry to a GeoJSON geometry dict.
+
+    Uses ``shapely.geometry.mapping`` directly — significantly faster than
+    round-tripping through ``GeoDataFrame.to_json()``.
+
+    Args:
+        geom: Any Shapely geometry.
+
+    Returns:
+        A plain ``dict`` conforming to the GeoJSON geometry spec.
+    """
+    return dict(mapping(geom))
+
+
+# ---------------------------------------------------------------------------
+# Core synchronous accessibility computation
+# ---------------------------------------------------------------------------
 
 
 def _compute_accessibility_sync(
@@ -76,7 +112,21 @@ def _compute_accessibility_sync(
     bbox: tuple[float, float, float, float],
 ) -> dict[str, Any]:
     """
-    Synchronous accessibility computation.
+    Compute isochrones and residential coverage (synchronous).
+
+    Args:
+        graph: NetworkX street graph.
+        amenities_gdf: GeoDataFrame of amenity point geometries.
+        residential_gdf: GeoDataFrame of residential buildings with a ``centroid`` column.
+        walking_speed_kmh: Walking speed used to compute the isochrone radius.
+        walk_minutes: Walk-time budget in minutes.
+        bbox: ``(min_lon, min_lat, max_lon, max_lat)`` — unused here but kept for
+              potential future spatial filtering.
+
+    Returns:
+        Dict with keys: ``coverage_pct``, ``total_residential``,
+        ``covered_residential``, ``amenity_count``, ``isochrone_geojson``,
+        ``amenity_geojson``, ``residential_geojson``.
     """
     walk_distance_m = _meters_from_speed_time(walking_speed_kmh, walk_minutes)
     logger.info(
@@ -86,9 +136,20 @@ def _compute_accessibility_sync(
         len(residential_gdf),
     )
 
-    # --- Build isochrone polygons ---
+    # --- Build per-amenity isochrone polygons ---
     isochrone_polygons: list[Polygon] = []
     amenity_features: list[dict] = []
+
+    # Build a KDTree of graph node positions once — O(n log n) upfront,
+    # O(log n) per amenity lookup, far cheaper than ox.nearest_nodes per call.
+    node_ids = list(graph.nodes)
+    if node_ids:
+        node_coords = np.array(
+            [(graph.nodes[n]["x"], graph.nodes[n]["y"]) for n in node_ids]
+        )
+        kd_tree = KDTree(node_coords)
+    else:
+        kd_tree = None
 
     for idx, row in amenities_gdf.iterrows():
         pt = row.geometry
@@ -96,18 +157,19 @@ def _compute_accessibility_sync(
             continue
 
         try:
-            # Snap amenity point to nearest graph node
-            center_node = ox.nearest_nodes(graph, X=pt.x, Y=pt.y)
+            if kd_tree is None:
+                continue
+            _, nearest_idx = kd_tree.query([pt.x, pt.y])
+            center_node = node_ids[nearest_idx]
             poly = _compute_isochrone_polygon(graph, center_node, walk_distance_m)
             if poly is not None and not poly.is_empty:
                 isochrone_polygons.append(poly)
 
             # Build amenity GeoJSON feature
-            props = {
+            props: dict[str, Any] = {
                 "amenity_id": str(idx),
                 "name": row.get("name", "Unknown"),
             }
-            # Safely get common OSM fields
             for field in ["addr:street", "opening_hours", "phone", "website"]:
                 val = row.get(field, None)
                 if val is not None and not (isinstance(val, float) and np.isnan(val)):
@@ -124,44 +186,51 @@ def _compute_accessibility_sync(
             logger.debug("Skipping amenity %s: %s", idx, exc)
             continue
 
-    # --- Merge isochrone polygons ---
-    if isochrone_polygons:
-        merged_isochrone = unary_union(isochrone_polygons)
-    else:
-        # Fallback: empty polygon
-        merged_isochrone = Polygon()
+    # --- Merge all isochrone polygons into one union ---
+    merged_isochrone: Polygon | MultiPolygon = (
+        unary_union(isochrone_polygons) if isochrone_polygons else Polygon()
+    )
 
     # --- Build per-amenity isochrone GeoJSON features ---
-    iso_features = []
-    for i, poly in enumerate(isochrone_polygons):
-        if poly and not poly.is_empty:
-            iso_features.append(
-                {
-                    "type": "Feature",
-                    "geometry": json.loads(gpd.GeoSeries([poly]).to_json())["features"][0]["geometry"],
-                    "properties": {
-                        "amenity_index": i,
-                        "walk_minutes": walk_minutes,
-                        "walk_distance_m": round(walk_distance_m),
-                    },
-                }
-            )
+    iso_features: list[dict] = [
+        {
+            "type": "Feature",
+            "geometry": _geometry_to_geojson(poly),
+            "properties": {
+                "amenity_index": i,
+                "walk_minutes": walk_minutes,
+                "walk_distance_m": round(walk_distance_m),
+            },
+        }
+        for i, poly in enumerate(isochrone_polygons)
+        if poly and not poly.is_empty
+    ]
 
-    # --- Coverage analysis ---
+    # --- Vectorised residential coverage check ---
     total_residential = len(residential_gdf)
-    covered_residential = 0
     residential_features: list[dict] = []
+    covered_residential = 0
 
-    if total_residential > 0 and not merged_isochrone.is_empty:
-        for idx, row in residential_gdf.iterrows():
+    if total_residential > 0:
+        if not merged_isochrone.is_empty:
+            # Use vectorised GeoSeries.apply for the containment check.
+            # Each centroid is tested against the merged isochrone polygon.
+            centroids: gpd.GeoSeries = residential_gdf["centroid"].apply(
+                lambda c: c if isinstance(c, Point) else c
+            )
+            covered_mask: list[bool] = centroids.apply(
+                lambda c: bool(merged_isochrone.contains(c))
+            ).tolist()
+            covered_residential = sum(covered_mask)
+        else:
+            covered_mask = [False] * total_residential
+
+        # Build residential GeoJSON features
+        for i, (idx, row) in enumerate(residential_gdf.iterrows()):
+            is_covered = covered_mask[i] if not merged_isochrone.is_empty else False
             centroid = row.get("centroid") or row.geometry.centroid
-            is_covered = merged_isochrone.contains(centroid)
-            if is_covered:
-                covered_residential += 1
-
-            geom = row.geometry
             try:
-                geom_json = json.loads(gpd.GeoSeries([geom]).to_json())["features"][0]["geometry"]
+                geom_json = _geometry_to_geojson(row.geometry)
             except Exception:
                 geom_json = {"type": "Point", "coordinates": [centroid.x, centroid.y]}
 
@@ -214,10 +283,22 @@ async def compute_accessibility(
 ) -> dict[str, Any]:
     """
     Async wrapper for the synchronous accessibility computation.
-    Runs in a thread pool to avoid blocking the event loop.
+
+    Offloads CPU-bound work to the default thread-pool executor so the
+    FastAPI event loop remains unblocked.
+
+    Args:
+        osm_data: Dict returned by :func:`~services.osm_service.fetch_osm_data`.
+        amenity: Amenity type key (informational only at this stage).
+        walking_speed_kmh: Walking speed in km/h.
+        walk_minutes: Walk-time budget in minutes.
+        bbox: ``(min_lon, min_lat, max_lon, max_lat)``.
+
+    Returns:
+        Result dict from :func:`_compute_accessibility_sync`.
     """
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(
+    loop = asyncio.get_running_loop()  # correct API for Python 3.10+
+    return await loop.run_in_executor(
         None,
         partial(
             _compute_accessibility_sync,
@@ -229,4 +310,3 @@ async def compute_accessibility(
             bbox,
         ),
     )
-    return result

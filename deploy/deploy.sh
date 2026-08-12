@@ -9,6 +9,8 @@
 #     * Cloud Run API
 #     * Artifact Registry API
 #     * Cloud Build API (optional, for remote builds)
+#   - A local .osm.pbf file in backend/data/ (download from geofabrik.de)
+#     before building if you want PBF data bundled into the image.
 #
 # Usage:
 #   chmod +x deploy/deploy.sh
@@ -34,10 +36,15 @@ AR_HOST="${GCP_REGION}-docker.pkg.dev"
 FULL_IMAGE="${AR_HOST}/${GCP_PROJECT_ID}/${REPO_NAME}/${IMAGE_NAME}:${IMAGE_TAG}"
 
 # Cloud Run settings
-MEMORY="${MEMORY:-1Gi}"
+# 2Gi is the minimum recommended to load regional .osm.pbf files into RAM.
+# Increase to 4Gi for national-scale extracts (e.g. great-britain-latest.osm.pbf).
+MEMORY="${MEMORY:-2Gi}"
 CPU="${CPU:-1}"
 MAX_INSTANCES="${MAX_INSTANCES:-10}"
 PORT="${PORT:-8000}"
+
+# Path to the PBF file inside the container (matches Dockerfile)
+PBF_FILE_PATH="${PBF_FILE_PATH:-data/greater-london-latest.osm.pbf}"
 
 # Frontend URL (set after frontend is deployed, for CORS)
 CORS_ORIGINS="${CORS_ORIGINS:-https://<YOUR_FRONTEND_URL>}"
@@ -128,7 +135,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --memory="$MEMORY" \
   --cpu="$CPU" \
   --max-instances="$MAX_INSTANCES" \
-  --set-env-vars="CORS_ORIGINS=${CORS_ORIGINS},OSMNX_USE_CACHE=1,LOG_LEVEL=INFO" \
+  --set-env-vars="CORS_ORIGINS=${CORS_ORIGINS},LOG_LEVEL=INFO,PBF_FILE_PATH=${PBF_FILE_PATH}" \
   --project="$GCP_PROJECT_ID"
 
 # ---------------------------------------------------------------------------

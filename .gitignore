@@ -64,3 +64,8 @@ yarn-error.log*
 # Testing
 coverage/
 .nyc_output/
+
+# Data
+backend/data/*.osm.pbf
+backend/data/*.osm
+*.pbf

@@ -240,7 +240,6 @@ export default function ControlPanel({
           </div>
         </div>
 
-        {/* Info box */}
         <div
           className="rounded-lg p-3 flex gap-2"
           style={{
@@ -253,7 +252,22 @@ export default function ControlPanel({
             The score shows what percentage of residential buildings fall within a{" "}
             <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>{" "}
             of any {AMENITY_OPTIONS.find(a => a.value === selectedAmenity)?.label.split(" ")[1]?.toLowerCase() ?? "amenity"}.
-            Data is fetched live from OpenStreetMap.
+            Data is parsed from a local Nigeria OSM file.
+          </p>
+        </div>
+
+        {/* First-parse latency notice */}
+        <div
+          className="rounded-lg p-3 flex gap-2"
+          style={{
+            background: "hsl(38 92% 50% / 0.08)",
+            border: "1px solid hsl(38 92% 50% / 0.25)",
+          }}
+        >
+          <Info size={14} className="flex-shrink-0 mt-0.5" style={{ color: "hsl(38 92% 50%)" }} />
+          <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
+            <strong style={{ color: "hsl(38 92% 70%)" }}>First analysis takes ~5 min</strong> while the 677 MB Nigeria PBF file is parsed.
+            {" "}Repeat queries for the same city are instant ⚡
           </p>
         </div>
 

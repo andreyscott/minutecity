@@ -118,16 +118,21 @@ class AnalyzeResponse(BaseModel):
 
 
 def _score_to_grade(score: float) -> str:
+    """
+    Convert a numeric coverage score (0–100) to a letter grade.
+
+    Thresholds:
+        A ≥ 90 | B ≥ 80 | C ≥ 70 | D ≥ 60 | F < 60
+    """
     if score >= 90:
         return "A"
-    elif score >= 80:
+    if score >= 80:
         return "B"
-    elif score >= 70:
+    if score >= 70:
         return "C"
-    elif score >= 60:
+    if score >= 60:
         return "D"
-    else:
-        return "F"
+    return "F"
 
 
 @router.post(
@@ -142,8 +147,14 @@ def _score_to_grade(score: float) -> str:
     ),
 )
 async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
-    """Main analysis endpoint."""
+    """
+    Main analysis endpoint.
+
+    Fetches live OSM data for the requested bounding box, computes walking
+    isochrones from each amenity, and returns an accessibility score.
+    """
     min_lon, min_lat, max_lon, max_lat = request.bbox
+    bbox = (min_lon, min_lat, max_lon, max_lat)
     logger.info(
         "Analysis request: amenity=%s bbox=[%.4f,%.4f,%.4f,%.4f] "
         "walk_minutes=%d speed=%.1f",
@@ -158,10 +169,7 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
 
     try:
         # Step 1: Fetch OSM data
-        osm_data = await fetch_osm_data(
-            bbox=(min_lon, min_lat, max_lon, max_lat),
-            amenity=request.amenity,
-        )
+        osm_data = await fetch_osm_data(bbox=bbox, amenity=request.amenity)
 
         # Step 2: Compute accessibility
         result = await compute_accessibility(
@@ -169,7 +177,7 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             amenity=request.amenity,
             walking_speed_kmh=request.walking_speed_kmh,
             walk_minutes=request.walk_minutes,
-            bbox=(min_lon, min_lat, max_lon, max_lat),
+            bbox=bbox,
         )
 
         score = round(result["coverage_pct"], 1)

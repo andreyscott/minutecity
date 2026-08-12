@@ -1,6 +1,6 @@
 fastapi>=0.111.0
 uvicorn[standard]>=0.29.0
-osmnx>=1.9.3
+pyrosm>=0.6.2
 geopandas>=0.14.4
 shapely>=2.0.4
 pandas>=2.2.2
