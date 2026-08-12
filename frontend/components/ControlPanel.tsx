@@ -48,7 +48,7 @@ export default function ControlPanel({
     >
       {/* Header */}
       <div
-        className="px-5 py-4 flex-shrink-0"
+        className="px-5 py-4 shrink-0"
         style={{
           background: "linear-gradient(180deg, hsl(222 47% 10%) 0%, hsl(222 47% 8%) 100%)",
           borderBottom: "1px solid hsl(222 30% 14%)",
@@ -247,7 +247,7 @@ export default function ControlPanel({
             border: "1px solid hsl(199 89% 48% / 0.2)",
           }}
         >
-          <Info size={14} className="flex-shrink-0 mt-0.5" style={{ color: "hsl(199 89% 48%)" }} />
+          <Info size={14} className="shrink-0 mt-0.5" style={{ color: "hsl(199 89% 48%)" }} />
           <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
             The score shows what percentage of residential buildings fall within a{" "}
             <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>{" "}
@@ -264,7 +264,7 @@ export default function ControlPanel({
             border: "1px solid hsl(38 92% 50% / 0.25)",
           }}
         >
-          <Info size={14} className="flex-shrink-0 mt-0.5" style={{ color: "hsl(38 92% 50%)" }} />
+          <Info size={14} className="shrink-0 mt-0.5" style={{ color: "hsl(38 92% 50%)" }} />
           <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
             <strong style={{ color: "hsl(38 92% 70%)" }}>First analysis takes ~5 min</strong> while the 677 MB Nigeria PBF file is parsed.
             {" "}Repeat queries for the same city are instant ⚡
@@ -318,7 +318,7 @@ export default function ControlPanel({
 
       {/* Footer */}
       <div
-        className="px-5 py-3 flex-shrink-0"
+        className="px-5 py-3 shrink-0"
         style={{ borderTop: "1px solid hsl(222 30% 14%)" }}
       >
         <p className="text-xs text-center" style={{ color: "hsl(215 20% 35%)" }}>

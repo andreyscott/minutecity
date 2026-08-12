@@ -44,6 +44,10 @@ export interface AnalyzeResponse {
   isochrone_geojson: GeoJSON.FeatureCollection;
   amenity_geojson: GeoJSON.FeatureCollection;
   residential_geojson: GeoJSON.FeatureCollection;
+  /** Server-side processing time in milliseconds. */
+  elapsed_ms?: number;
+  /** True when the OSM data was served from the in-process cache. */
+  cached?: boolean;
 }
 
 // ─── Error class ──────────────────────────────────────────────────────────────

@@ -44,7 +44,7 @@ const CustomTooltip = ({
 };
 
 export default function ScoreCard({ result }: ScoreCardProps) {
-  const { score, grade, summary } = result;
+  const { score, grade, summary, elapsed_ms, cached } = result;
   const color = gradeColor(grade);
   const description = gradeDescription(grade, score);
 
@@ -83,6 +83,15 @@ export default function ScoreCard({ result }: ScoreCardProps) {
       value: `${summary.walking_speed_kmh} km/h`,
     },
   ];
+
+  // Format elapsed time into a human-readable string
+  const elapsedLabel = elapsed_ms != null
+    ? elapsed_ms >= 60_000
+      ? `${(elapsed_ms / 60_000).toFixed(1)} min`
+      : elapsed_ms >= 1_000
+        ? `${(elapsed_ms / 1_000).toFixed(1)} s`
+        : `${elapsed_ms} ms`
+    : null;
 
   return (
     <div className="animate-fade-in space-y-4">
@@ -180,6 +189,40 @@ export default function ScoreCard({ result }: ScoreCardProps) {
             </span>
           </div>
         ))}
+
+        {/* Performance row — elapsed time + cache badge */}
+        {(elapsedLabel || cached != null) && (
+          <div
+            className="flex items-center justify-between pt-2 mt-1"
+            style={{ borderTop: "1px solid hsl(222 30% 18%)" }}
+          >
+            <span className="text-xs" style={{ color: "hsl(215 20% 50%)" }}>
+              Analysis time
+            </span>
+            <span className="flex items-center gap-1.5">
+              {cached && (
+                <span
+                  className="text-xs font-semibold px-1.5 py-0.5 rounded-full"
+                  style={{
+                    background: "hsl(199 89% 48% / 0.12)",
+                    color: "hsl(199 89% 48%)",
+                    border: "1px solid hsl(199 89% 48% / 0.3)",
+                  }}
+                >
+                  ⚡ Cached
+                </span>
+              )}
+              {elapsedLabel && (
+                <span
+                  className="text-xs font-semibold"
+                  style={{ color: "hsl(215 25% 75%)" }}
+                >
+                  {elapsedLabel}
+                </span>
+              )}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* OSM attribution */}

@@ -17,9 +17,9 @@ from shapely.geometry import Point, Polygon
 
 from services.accessibility import (
     _compute_accessibility_sync,
-    _compute_isochrone_polygon,
+    _isochrone_polygon,
     _geometry_to_geojson,
-    _meters_from_speed_time,
+    _walk_distance_m,
     compute_accessibility,
 )
 
@@ -90,17 +90,17 @@ def _generate_mock_data(bbox: tuple[float, float, float, float], amenity: str) -
 
 def test_meters_from_speed_time_standard():
     """5 km/h for 15 min = 1250 m."""
-    assert _meters_from_speed_time(5.0, 15) == pytest.approx(1250.0)
+    assert _walk_distance_m(5.0, 15) == pytest.approx(1250.0)
 
 
 def test_meters_from_speed_time_fast():
     """10 km/h for 30 min = 5000 m."""
-    assert _meters_from_speed_time(10.0, 30) == pytest.approx(5000.0)
+    assert _walk_distance_m(10.0, 30) == pytest.approx(5000.0)
 
 
 def test_meters_from_speed_time_slow():
     """1 km/h for 5 min ≈ 83.33 m."""
-    assert _meters_from_speed_time(1.0, 5) == pytest.approx(1000 / 60 * 5, rel=1e-4)
+    assert _walk_distance_m(1.0, 5) == pytest.approx(1000 / 60 * 5, rel=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +176,7 @@ def _make_grid_graph(n: int = 5, edge_length: float = 100.0):
 def test_compute_isochrone_polygon_returns_polygon():
     """Should return a Polygon when enough reachable nodes exist."""
     G = _make_grid_graph()
-    poly = _compute_isochrone_polygon(G, center_node=12, walk_distance_m=500.0)
+    poly = _isochrone_polygon(G, center_node=12, walk_dist_m=500.0)
     assert poly is not None
     assert not poly.is_empty
 
@@ -185,7 +185,7 @@ def test_compute_isochrone_polygon_returns_none_for_isolated_node():
     """Should return None when the node has no reachable neighbours."""
     G = nx.MultiDiGraph()
     G.add_node(0, x=0.0, y=0.0)  # isolated node
-    result = _compute_isochrone_polygon(G, center_node=0, walk_distance_m=1000.0)
+    result = _isochrone_polygon(G, center_node=0, walk_dist_m=1000.0)
     assert result is None
 
 

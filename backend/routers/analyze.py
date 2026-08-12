@@ -1,6 +1,7 @@
 """Router: /analyze — 15-minute walkability analysis endpoint."""
 
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -19,12 +20,12 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 SUPPORTED_AMENITIES = {
-    "hospital": "Hospitals",
-    "school": "Schools",
-    "pharmacy": "Pharmacies",
+    "hospital":    "Hospitals",
+    "school":      "Schools",
+    "pharmacy":    "Pharmacies",
     "supermarket": "Supermarkets",
-    "park": "Parks",
-    "library": "Libraries",
+    "park":        "Parks",
+    "library":     "Libraries",
 }
 
 
@@ -71,9 +72,7 @@ class AnalyzeRequest(BaseModel):
         if min_lat >= max_lat:
             raise ValueError("minLat must be less than maxLat")
         # Prevent excessively large bounding boxes (performance guard)
-        lon_span = max_lon - min_lon
-        lat_span = max_lat - min_lat
-        if lon_span > 0.5 or lat_span > 0.5:
+        if (max_lon - min_lon) > 0.5 or (max_lat - min_lat) > 0.5:
             raise ValueError(
                 "Bounding box is too large. Maximum span is 0.5 degrees "
                 "(~55 km). Please select a smaller area."
@@ -110,6 +109,8 @@ class AnalyzeResponse(BaseModel):
     isochrone_geojson: dict[str, Any]
     amenity_geojson: dict[str, Any]
     residential_geojson: dict[str, Any]
+    elapsed_ms: int = Field(..., description="Server-side processing time in milliseconds")
+    cached: bool = Field(..., description="True when the OSM data was served from cache")
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +119,7 @@ class AnalyzeResponse(BaseModel):
 
 
 def _score_to_grade(score: float) -> str:
-    """
-    Convert a numeric coverage score (0–100) to a letter grade.
+    """Convert a numeric coverage score (0–100) to a letter grade.
 
     Thresholds:
         A ≥ 90 | B ≥ 80 | C ≥ 70 | D ≥ 60 | F < 60
@@ -140,36 +140,32 @@ def _score_to_grade(score: float) -> str:
     response_model=AnalyzeResponse,
     summary="Analyze 15-minute walkability",
     description=(
-        "Given a bounding box and amenity type, fetches live OpenStreetMap data, "
-        "computes 15-minute walking isochrones from each amenity, and returns "
-        "an accessibility score representing the percentage of residential buildings "
-        "within walking distance."
+        "Given a bounding box and amenity type, parses a local OpenStreetMap "
+        "PBF file to compute 15-minute walking isochrones from each amenity, "
+        "and returns an accessibility score representing the percentage of "
+        "residential buildings within walking distance."
     ),
 )
 async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
-    """
-    Main analysis endpoint.
+    """Main analysis endpoint.
 
-    Fetches live OSM data for the requested bounding box, computes walking
-    isochrones from each amenity, and returns an accessibility score.
+    Parses the local .osm.pbf file for the requested bounding box (results
+    are cached in-process after the first parse), computes walking isochrones
+    from each amenity, and returns an accessibility score.
     """
     min_lon, min_lat, max_lon, max_lat = request.bbox
     bbox = (min_lon, min_lat, max_lon, max_lat)
+    t_start = time.perf_counter()
     logger.info(
         "Analysis request: amenity=%s bbox=[%.4f,%.4f,%.4f,%.4f] "
         "walk_minutes=%d speed=%.1f",
-        request.amenity,
-        min_lon,
-        min_lat,
-        max_lon,
-        max_lat,
-        request.walk_minutes,
-        request.walking_speed_kmh,
+        request.amenity, min_lon, min_lat, max_lon, max_lat,
+        request.walk_minutes, request.walking_speed_kmh,
     )
 
     try:
-        # Step 1: Fetch OSM data
-        osm_data = await fetch_osm_data(bbox=bbox, amenity=request.amenity)
+        # Step 1: Fetch OSM data (returns data + cache-hit flag)
+        osm_data, cached = await fetch_osm_data(bbox=bbox, amenity=request.amenity)
 
         # Step 2: Compute accessibility
         result = await compute_accessibility(
@@ -182,6 +178,12 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
 
         score = round(result["coverage_pct"], 1)
         grade = _score_to_grade(score)
+        elapsed_ms = round((time.perf_counter() - t_start) * 1000)
+
+        logger.info(
+            "Analysis complete: score=%.1f grade=%s cached=%s elapsed=%dms",
+            score, grade, cached, elapsed_ms,
+        )
 
         return AnalyzeResponse(
             score=score,
@@ -199,20 +201,28 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             isochrone_geojson=result["isochrone_geojson"],
             amenity_geojson=result["amenity_geojson"],
             residential_geojson=result["residential_geojson"],
+            elapsed_ms=elapsed_ms,
+            cached=cached,
         )
 
     except ValueError as exc:
         logger.warning("Validation error: %s", exc)
         raise HTTPException(status_code=422, detail=str(exc))
+    except FileNotFoundError as exc:
+        logger.error("PBF data file missing: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="OSM data file not found on server. Please contact the administrator.",
+        )
     except TimeoutError as exc:
-        logger.error("Overpass API timeout: %s", exc)
+        logger.error("PBF extraction timed out: %s", exc)
         raise HTTPException(
             status_code=504,
-            detail="The OSM data server timed out. Please try a smaller bounding box or try again shortly.",
+            detail="Data extraction timed out. Try a smaller bounding box.",
         )
     except Exception as exc:
         logger.exception("Unexpected error during analysis")
         raise HTTPException(
             status_code=500,
-            detail=f"Analysis failed: {str(exc)}",
+            detail=f"Analysis failed: {exc}",
         )

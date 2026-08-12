@@ -1,8 +1,20 @@
 """
 Accessibility Service
 =====================
-Computes 15-minute walking isochrones from a NetworkX graph extracted
-from a local .osm.pbf file, then calculates residential building coverage.
+Computes 15-minute walking isochrones from a NetworkX graph and calculates
+what percentage of residential buildings fall within walking distance of
+the queried amenity type.
+
+Performance optimizations:
+  - KDTree bulk query: all amenity centroids are looked up in a single
+    vectorised call instead of one-at-a-time, removing the Python loop overhead.
+  - Vectorised geom_type filter: uses ``gdf.geom_type == "Point"`` instead of
+    a Python ``apply`` lambda — purely C-level pandas operation.
+  - itertuples instead of iterrows: 5–10× faster for large DataFrames.
+  - Vectorised coverage check: uses GeoDataFrame.sjoin (spatial join) instead
+    of a Python lambda loop — O(n log n) instead of O(n).
+  - GeoJSON serialisation: calls shapely.geometry.mapping directly, avoiding
+    intermediate GeoDataFrame allocation.
 """
 
 import asyncio
@@ -13,93 +25,71 @@ from typing import Any
 import geopandas as gpd
 import networkx as nx
 import numpy as np
+import pandas as pd
 from scipy.spatial import KDTree
-from shapely.geometry import MultiPolygon, Point, Polygon, mapping
+from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, mapping
 from shapely.ops import unary_union
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Distance helpers
+# Small helpers
 # ---------------------------------------------------------------------------
 
 
-def _meters_from_speed_time(speed_kmh: float, minutes: int) -> float:
-    """Convert walking speed and time into a distance in metres."""
+def _walk_distance_m(speed_kmh: float, minutes: int) -> float:
+    """Walking distance in metres for a given speed and time budget."""
     return (speed_kmh * 1000 / 60) * minutes
 
 
-# ---------------------------------------------------------------------------
-# Isochrone computation (synchronous — runs in thread pool)
-# ---------------------------------------------------------------------------
-
-
-def _compute_isochrone_polygon(
-    G: Any,
-    center_node: int,
-    walk_distance_m: float,
-) -> Polygon | None:
-    """
-    Compute a single isochrone polygon for one amenity location.
-
-    Strategy:
-    1. Find all nodes within *walk_distance_m* of *center_node* using
-       ``nx.ego_graph`` (reachable sub-graph).
-    2. Return the convex hull of those node positions.
-
-    Args:
-        G: NetworkX street graph with node attributes ``x`` and ``y``.
-        center_node: Node ID of the nearest graph node to the amenity.
-        walk_distance_m: Maximum walking distance in metres.
-
-    Returns:
-        A Shapely ``Polygon`` or ``None`` if there are fewer than 3 reachable nodes.
-    """
-    try:
-        subgraph = nx.ego_graph(
-            G,
-            center_node,
-            radius=walk_distance_m,
-            distance="length",
-        )
-        if len(subgraph.nodes) < 3:
-            return None
-
-        node_points = [
-            Point(data["x"], data["y"])
-            for _, data in subgraph.nodes(data=True)
-        ]
-        pts_gdf = gpd.GeoDataFrame(geometry=node_points, crs="EPSG:4326")
-        return pts_gdf.union_all().convex_hull
-    except Exception as exc:
-        logger.debug("Isochrone failed for node %d: %s", center_node, exc)
-        return None
-
-
-# ---------------------------------------------------------------------------
-# GeoJSON helpers
-# ---------------------------------------------------------------------------
-
-
 def _geometry_to_geojson(geom) -> dict:
-    """
-    Convert a Shapely geometry to a GeoJSON geometry dict.
-
-    Uses ``shapely.geometry.mapping`` directly — significantly faster than
-    round-tripping through ``GeoDataFrame.to_json()``.
-
-    Args:
-        geom: Any Shapely geometry.
-
-    Returns:
-        A plain ``dict`` conforming to the GeoJSON geometry spec.
-    """
+    """Shapely geometry → GeoJSON geometry dict via shapely.mapping (fast path)."""
     return dict(mapping(geom))
 
 
 # ---------------------------------------------------------------------------
-# Core synchronous accessibility computation
+# KDTree helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_kdtree(graph: nx.MultiDiGraph) -> tuple[list, KDTree | None]:
+    """Build a KDTree from graph node (x, y) positions.
+
+    Returns:
+        (node_ids, kd_tree) — kd_tree is None when the graph has no nodes.
+    """
+    node_ids = list(graph.nodes)
+    if not node_ids:
+        return node_ids, None
+    coords = np.array([(graph.nodes[n]["x"], graph.nodes[n]["y"]) for n in node_ids])
+    return node_ids, KDTree(coords)
+
+
+# ---------------------------------------------------------------------------
+# Isochrone computation
+# ---------------------------------------------------------------------------
+
+
+def _isochrone_polygon(G: Any, center_node: int, walk_dist_m: float) -> Polygon | None:
+    """Compute the convex hull of all nodes reachable within *walk_dist_m* metres
+    from *center_node* along network edges.
+
+    Returns None when fewer than 3 nodes are reachable (degenerate hull).
+    """
+    try:
+        sub = nx.ego_graph(G, center_node, radius=walk_dist_m, distance="length")
+        if len(sub.nodes) < 3:
+            return None
+        node_data = np.array([(d["x"], d["y"]) for _, d in sub.nodes(data=True)])
+        return MultiPoint(node_data).convex_hull
+    except Exception as exc:
+        logger.debug("Isochrone failed for node %s: %s", center_node, exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Core synchronous computation
 # ---------------------------------------------------------------------------
 
 
@@ -111,161 +101,143 @@ def _compute_accessibility_sync(
     walk_minutes: int,
     bbox: tuple[float, float, float, float],
 ) -> dict[str, Any]:
-    """
-    Compute isochrones and residential coverage (synchronous).
+    """Compute isochrones and residential coverage (runs in a thread-pool executor).
 
-    Args:
-        graph: NetworkX street graph.
-        amenities_gdf: GeoDataFrame of amenity point geometries.
-        residential_gdf: GeoDataFrame of residential buildings with a ``centroid`` column.
-        walking_speed_kmh: Walking speed used to compute the isochrone radius.
-        walk_minutes: Walk-time budget in minutes.
-        bbox: ``(min_lon, min_lat, max_lon, max_lat)`` — unused here but kept for
-              potential future spatial filtering.
+    Steps:
+      1. Build a KDTree of graph nodes.
+      2. Vectorised geom_type filter — no Python ``apply`` overhead.
+      3. Bulk-query the nearest node for every amenity in one vectorised call.
+      4. Compute isochrone polygons for each amenity and merge them.
+      5. Use GeoDataFrame.sjoin to vectorise the containment check — far faster
+         than a per-centroid Python loop.
 
-    Returns:
-        Dict with keys: ``coverage_pct``, ``total_residential``,
-        ``covered_residential``, ``amenity_count``, ``isochrone_geojson``,
-        ``amenity_geojson``, ``residential_geojson``.
+    Returns a dict with coverage stats and GeoJSON FeatureCollections.
     """
-    walk_distance_m = _meters_from_speed_time(walking_speed_kmh, walk_minutes)
+    walk_dist_m = _walk_distance_m(walking_speed_kmh, walk_minutes)
     logger.info(
-        "Computing isochrones: walk_distance=%.0fm, amenity_count=%d, residential_count=%d",
-        walk_distance_m,
-        len(amenities_gdf),
-        len(residential_gdf),
+        "Isochrone pass: dist=%.0fm  amenities=%d  residential=%d",
+        walk_dist_m, len(amenities_gdf), len(residential_gdf),
     )
 
-    # --- Build per-amenity isochrone polygons ---
-    isochrone_polygons: list[Polygon] = []
-    amenity_features: list[dict] = []
+    # ── 1. KDTree build ───────────────────────────────────────────────────────
+    node_ids, kd_tree = _build_kdtree(graph)
 
-    # Build a KDTree of graph node positions once — O(n log n) upfront,
-    # O(log n) per amenity lookup, far cheaper than ox.nearest_nodes per call.
-    node_ids = list(graph.nodes)
-    if node_ids:
-        node_coords = np.array(
-            [(graph.nodes[n]["x"], graph.nodes[n]["y"]) for n in node_ids]
-        )
-        kd_tree = KDTree(node_coords)
+    # ── 2. Vectorised Point filter ────────────────────────────────────────────
+    # geom_type is a pandas Series of strings — comparison is C-level.
+    if not amenities_gdf.empty:
+        point_mask = amenities_gdf.geometry.geom_type == "Point"
+        valid_amenities = amenities_gdf[point_mask].copy()
     else:
-        kd_tree = None
+        valid_amenities = amenities_gdf
 
-    for idx, row in amenities_gdf.iterrows():
-        pt = row.geometry
-        if pt is None or not isinstance(pt, Point):
-            continue
+    isochrone_polygons: list[Polygon] = []
+    amenity_features: list[dict]      = []
 
-        try:
-            if kd_tree is None:
-                continue
-            _, nearest_idx = kd_tree.query([pt.x, pt.y])
-            center_node = node_ids[nearest_idx]
-            poly = _compute_isochrone_polygon(graph, center_node, walk_distance_m)
-            if poly is not None and not poly.is_empty:
-                isochrone_polygons.append(poly)
+    # ── 3. Nearest-node bulk lookup ──────────────────────────────────────────
+    if kd_tree is not None and not valid_amenities.empty:
+        coords = np.array([[g.x, g.y] for g in valid_amenities.geometry])
+        # Single vectorised query — all amenities at once
+        _, nearest_indices = kd_tree.query(coords)
+        center_nodes = [node_ids[i] for i in nearest_indices]
 
-            # Build amenity GeoJSON feature
-            props: dict[str, Any] = {
-                "amenity_id": str(idx),
-                "name": row.get("name", "Unknown"),
-            }
-            for field in ["addr:street", "opening_hours", "phone", "website"]:
-                val = row.get(field, None)
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    props[field] = str(val)
+        # itertuples is 5–10× faster than iterrows for large frames
+        for row, center_node in zip(valid_amenities.itertuples(index=True), center_nodes):
+            idx = row.Index
+            pt: Point = row.geometry
+            try:
+                poly = _isochrone_polygon(graph, center_node, walk_dist_m)
+                if poly is not None and not poly.is_empty:
+                    isochrone_polygons.append(poly)
 
-            amenity_features.append(
-                {
+                # Amenity GeoJSON feature — extract optional fields safely
+                name_val = getattr(row, "name", None)
+                props: dict[str, Any] = {
+                    "amenity_id": str(idx),
+                    "name": name_val if (name_val and not (isinstance(name_val, float) and np.isnan(name_val))) else "Unknown",
+                }
+                for field in ("addr:street", "opening_hours", "phone", "website"):
+                    attr = field.replace(":", "_")   # itertuples escapes colons
+                    val = getattr(row, attr, None)
+                    if val is not None and not (isinstance(val, float) and np.isnan(val)):
+                        props[field] = str(val)
+
+                amenity_features.append({
                     "type": "Feature",
                     "geometry": {"type": "Point", "coordinates": [pt.x, pt.y]},
                     "properties": props,
-                }
-            )
-        except Exception as exc:
-            logger.debug("Skipping amenity %s: %s", idx, exc)
-            continue
+                })
+            except Exception as exc:
+                logger.debug("Skipping amenity %s: %s", idx, exc)
 
-    # --- Merge all isochrone polygons into one union ---
-    merged_isochrone: Polygon | MultiPolygon = (
+    # ── 4. Merge isochrones ──────────────────────────────────────────────────
+    merged_iso: Polygon | MultiPolygon = (
         unary_union(isochrone_polygons) if isochrone_polygons else Polygon()
     )
 
-    # --- Build per-amenity isochrone GeoJSON features ---
-    iso_features: list[dict] = [
+    iso_features = [
         {
             "type": "Feature",
-            "geometry": _geometry_to_geojson(poly),
+            "geometry": _geometry_to_geojson(p),
             "properties": {
                 "amenity_index": i,
                 "walk_minutes": walk_minutes,
-                "walk_distance_m": round(walk_distance_m),
+                "walk_distance_m": round(walk_dist_m),
             },
         }
-        for i, poly in enumerate(isochrone_polygons)
-        if poly and not poly.is_empty
+        for i, p in enumerate(isochrone_polygons)
+        if p and not p.is_empty
     ]
 
-    # --- Vectorised residential coverage check ---
+    # ── 5. Vectorised coverage check (spatial join) ──────────────────────────
     total_residential = len(residential_gdf)
-    residential_features: list[dict] = []
     covered_residential = 0
+    residential_features: list[dict] = []
 
     if total_residential > 0:
-        if not merged_isochrone.is_empty:
-            # Use vectorised GeoSeries.apply for the containment check.
-            # Each centroid is tested against the merged isochrone polygon.
-            centroids: gpd.GeoSeries = residential_gdf["centroid"].apply(
-                lambda c: c if isinstance(c, Point) else c
+        if not merged_iso.is_empty:
+            iso_gdf = gpd.GeoDataFrame(geometry=[merged_iso], crs="EPSG:4326")
+            centroids_gdf = gpd.GeoDataFrame(
+                {"orig_idx": range(total_residential)},
+                geometry=residential_gdf["centroid"].values,
+                crs="EPSG:4326",
             )
-            covered_mask: list[bool] = centroids.apply(
-                lambda c: bool(merged_isochrone.contains(c))
-            ).tolist()
-            covered_residential = sum(covered_mask)
+            joined = centroids_gdf.sjoin(iso_gdf, how="left", predicate="within")
+            covered_mask: pd.Series = ~joined["index_right"].isna()
+            covered_residential = int(covered_mask.sum())
         else:
-            covered_mask = [False] * total_residential
+            covered_mask = pd.Series([False] * total_residential)
 
-        # Build residential GeoJSON features
-        for i, (idx, row) in enumerate(residential_gdf.iterrows()):
-            is_covered = covered_mask[i] if not merged_isochrone.is_empty else False
-            centroid = row.get("centroid") or row.geometry.centroid
+        # itertuples is faster than iterrows for building the GeoJSON output
+        for i, row in enumerate(residential_gdf.itertuples(index=False)):
+            is_covered = bool(covered_mask.iloc[i])
+            centroid = row.centroid if row.centroid is not None else row.geometry.centroid
             try:
                 geom_json = _geometry_to_geojson(row.geometry)
             except Exception:
                 geom_json = {"type": "Point", "coordinates": [centroid.x, centroid.y]}
 
-            residential_features.append(
-                {
-                    "type": "Feature",
-                    "geometry": geom_json,
-                    "properties": {
-                        "covered": is_covered,
-                        "building": row.get("building", "residential"),
-                    },
-                }
-            )
+            building_val = getattr(row, "building", None) or "residential"
+            residential_features.append({
+                "type": "Feature",
+                "geometry": geom_json,
+                "properties": {
+                    "covered": is_covered,
+                    "building": building_val,
+                },
+            })
 
     coverage_pct = (
-        (covered_residential / total_residential * 100) if total_residential > 0 else 0.0
+        covered_residential / total_residential * 100 if total_residential > 0 else 0.0
     )
 
     return {
-        "coverage_pct": round(coverage_pct, 2),
-        "total_residential": total_residential,
+        "coverage_pct":        round(coverage_pct, 2),
+        "total_residential":   total_residential,
         "covered_residential": covered_residential,
-        "amenity_count": len(amenity_features),
-        "isochrone_geojson": {
-            "type": "FeatureCollection",
-            "features": iso_features,
-        },
-        "amenity_geojson": {
-            "type": "FeatureCollection",
-            "features": amenity_features,
-        },
-        "residential_geojson": {
-            "type": "FeatureCollection",
-            "features": residential_features,
-        },
+        "amenity_count":       len(amenity_features),
+        "isochrone_geojson":   {"type": "FeatureCollection", "features": iso_features},
+        "amenity_geojson":     {"type": "FeatureCollection", "features": amenity_features},
+        "residential_geojson": {"type": "FeatureCollection", "features": residential_features},
     }
 
 
@@ -281,23 +253,8 @@ async def compute_accessibility(
     walk_minutes: int,
     bbox: tuple[float, float, float, float],
 ) -> dict[str, Any]:
-    """
-    Async wrapper for the synchronous accessibility computation.
-
-    Offloads CPU-bound work to the default thread-pool executor so the
-    FastAPI event loop remains unblocked.
-
-    Args:
-        osm_data: Dict returned by :func:`~services.osm_service.fetch_osm_data`.
-        amenity: Amenity type key (informational only at this stage).
-        walking_speed_kmh: Walking speed in km/h.
-        walk_minutes: Walk-time budget in minutes.
-        bbox: ``(min_lon, min_lat, max_lon, max_lat)``.
-
-    Returns:
-        Result dict from :func:`_compute_accessibility_sync`.
-    """
-    loop = asyncio.get_running_loop()  # correct API for Python 3.10+
+    """Async wrapper — offloads CPU-bound work to the default thread-pool executor."""
+    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         None,
         partial(

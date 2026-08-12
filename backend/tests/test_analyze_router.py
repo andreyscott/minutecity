@@ -20,8 +20,9 @@ client = TestClient(app)
 def mock_fetch_osm_data():
     """Mock the fetch_osm_data dependency for all router tests."""
     async def _mock_fetch(bbox, amenity):
-        return _generate_mock_data(bbox, amenity)
-        
+        # Return (data, cached) tuple to match the updated fetch_osm_data signature
+        return _generate_mock_data(bbox, amenity), False
+
     with patch("routers.analyze.fetch_osm_data", side_effect=_mock_fetch):
         yield
 
@@ -141,12 +142,19 @@ def test_analyze_success_mock():
     assert "isochrone_geojson" in body
     assert "amenity_geojson" in body
     assert "residential_geojson" in body
+    assert "elapsed_ms" in body
+    assert "cached" in body
 
     # Score is a float in [0, 100]
     assert 0.0 <= body["score"] <= 100.0
 
     # Grade is one of A-F
     assert body["grade"] in {"A", "B", "C", "D", "F"}
+
+    # Performance fields
+    assert isinstance(body["elapsed_ms"], int)
+    assert isinstance(body["cached"], bool)
+    assert body["cached"] is False  # fresh mock result
 
     # GeoJSON collections have the right type
     for key in ("isochrone_geojson", "amenity_geojson", "residential_geojson"):

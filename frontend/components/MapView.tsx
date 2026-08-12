@@ -169,6 +169,11 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
       },
     });
 
+    // Remove stale event handlers before registering new ones
+    m.off("click", "amenity-circle");
+    m.off("mouseenter", "amenity-circle");
+    m.off("mouseleave", "amenity-circle");
+
     // Popup on amenity click
     m.on("click", "amenity-circle", (e) => {
       const feature = e.features?.[0];

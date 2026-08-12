@@ -57,7 +57,7 @@ export default function Home() {
       const stepInterval = setInterval(() => {
         stepIndex = Math.min(stepIndex + 1, LOADING_STEPS.length - 1);
         setLoadingStep(LOADING_STEPS[stepIndex]);
-      }, 4000);
+      }, 3000);
 
       try {
         const data = await analyzeCity({
@@ -103,11 +103,11 @@ export default function Home() {
               color: "hsl(0 84% 80%)",
             }}
           >
-            <AlertTriangle size={16} className="flex-shrink-0 mt-0.5" />
+            <AlertTriangle size={16} className="shrink-0 mt-0.5" />
             <span className="flex-1">{error}</span>
             <button
               onClick={() => setError(null)}
-              className="flex-shrink-0 hover:opacity-70 transition-opacity"
+              className="shrink-0 hover:opacity-70 transition-opacity"
             >
               <X size={14} />
             </button>

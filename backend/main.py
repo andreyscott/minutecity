@@ -3,6 +3,7 @@
 Main application entry point.
 """
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -13,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from routers import analyze
-from services.osm_service import get_cache_info
+from services.osm_service import get_cache_info, fetch_osm_data
 
 load_dotenv()
 
@@ -34,16 +35,37 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Verify local PBF data file is present on startup."""
+    """Startup: verify PBF file exists and pre-warm the cache in the background."""
     pbf_path = os.getenv("PBF_FILE_PATH", "data/greater-london-latest.osm.pbf")
     if os.path.exists(pbf_path):
         size_mb = os.path.getsize(pbf_path) / (1024 * 1024)
         logger.info("PBF data file found: %s (%.1f MB)", pbf_path, size_mb)
+
+        # Pre-warm the cache for the default Lagos bbox so the first user
+        # request is served from cache rather than triggering a cold parse.
+        default_bbox = tuple(
+            float(v) for v in
+            os.getenv("PREWARM_BBOX", "3.355,6.43,3.455,6.51").split(",")
+        )
+        default_amenity = os.getenv("PREWARM_AMENITY", "hospital")
+
+        async def _prewarm():
+            try:
+                logger.info(
+                    "Pre-warming cache: bbox=%s amenity=%s",
+                    default_bbox, default_amenity,
+                )
+                await fetch_osm_data(bbox=default_bbox, amenity=default_amenity)  # type: ignore[arg-type]
+                logger.info("Cache pre-warm complete.")
+            except Exception as exc:
+                logger.warning("Cache pre-warm failed (non-fatal): %s", exc)
+
+        asyncio.create_task(_prewarm())
     else:
         logger.warning(
             "PBF data file NOT found at '%s'. "
             "Download a regional extract from https://download.geofabrik.de/ "
-            "and place it at the path configured by PBF_FILE_PATH.",
+            "and set PBF_FILE_PATH in your .env file.",
             pbf_path,
         )
     yield
