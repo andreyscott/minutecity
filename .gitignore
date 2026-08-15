@@ -66,8 +66,7 @@ coverage/
 .nyc_output/
 
 # Data
-backend/data/*.osm.pbf
-backend/data/*.osm
-*.pbf
-nigeria-latest.osm.pbf
-nigeria-260809.osm.pbf
+
+# Explicitly allow the smaller lagos file to be baked into the repo
+!backend/data/lagos.pbf
+!lagos.pbf

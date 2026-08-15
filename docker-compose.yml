@@ -12,7 +12,7 @@ services:
       - PYTHONUNBUFFERED=1
       # Allow requests from the browser (running on the host machine)
       - CORS_ORIGINS=http://localhost:3000
-      - PBF_FILE_PATH=data/nigeria-260809.osm.pbf
+      - PBF_FILE_PATH=data/lagos.pbf
       - LOG_LEVEL=INFO
     volumes:
       - osmnx_cache:/app/cache

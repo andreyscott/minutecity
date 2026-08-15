@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: verify PBF file exists and pre-warm the cache in the background."""
-    pbf_path = os.getenv("PBF_FILE_PATH", "data/greater-london-latest.osm.pbf")
+    pbf_path = os.getenv("PBF_FILE_PATH", "data/lagos.pbf")
     if os.path.exists(pbf_path):
         size_mb = os.path.getsize(pbf_path) / (1024 * 1024)
         logger.info("PBF data file found: %s (%.1f MB)", pbf_path, size_mb)

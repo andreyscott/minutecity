@@ -280,7 +280,7 @@ async def fetch_osm_data(
     elif min_lon >= 7:
         pbf_path = "data/abuja_7.234,8.909_7.745,9.22.osm.pbf"
     else:
-        pbf_path = os.getenv("PBF_FILE_PATH", "data/edostate_4.84,6.043_6.884,7.295.osm.pbf")
+        pbf_path = os.getenv("PBF_FILE_PATH", "data/lagos.pbf")
 
     if not os.path.exists(pbf_path):
         logger.error("PBF file not found: %s", pbf_path)
