@@ -48,6 +48,68 @@ def test_residential_tags_has_building_key():
 
 
 # ---------------------------------------------------------------------------
+# _cache_key — rounding / collapsing behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_cache_key_rounds_to_2dp():
+    """Two bboxes within 0.005° of each other must produce identical cache keys."""
+    from services.osm_service import _cache_key
+
+    bbox_a = (3.3551, 6.4301, 3.4549, 6.5099)
+    bbox_b = (3.3549, 6.4299, 3.4551, 6.5101)
+    assert _cache_key(bbox_a, "hospital") == _cache_key(bbox_b, "hospital"), (
+        "Bboxes within 0.01° should collapse to the same cache key"
+    )
+
+
+def test_cache_key_differs_for_different_amenity():
+    """Same bbox but different amenity must produce different cache keys."""
+    from services.osm_service import _cache_key
+
+    bbox = (3.355, 6.43, 3.455, 6.51)
+    assert _cache_key(bbox, "hospital") != _cache_key(bbox, "school")
+
+
+def test_cache_key_differs_for_far_apart_bboxes():
+    """Bboxes more than 0.005° apart should produce different cache keys."""
+    from services.osm_service import _cache_key
+
+    bbox_a = (3.355, 6.43, 3.455, 6.51)
+    bbox_b = (3.450, 6.52, 3.550, 6.60)
+    assert _cache_key(bbox_a, "hospital") != _cache_key(bbox_b, "hospital")
+
+
+# ---------------------------------------------------------------------------
+# get_cache_info — return structure
+# ---------------------------------------------------------------------------
+
+
+def test_get_cache_info_structure():
+    """get_cache_info() must always return a dict with entries, max_entries, keys."""
+    from services.osm_service import get_cache_info
+
+    info = get_cache_info()
+    assert isinstance(info, dict)
+    assert "entries" in info
+    assert "max_entries" in info
+    assert "keys" in info
+    assert isinstance(info["entries"], int)
+    assert isinstance(info["max_entries"], int)
+    assert isinstance(info["keys"], list)
+    assert info["entries"] >= 0
+    assert info["max_entries"] > 0
+
+
+def test_get_cache_info_entries_consistent():
+    """entries count must match the length of the keys list."""
+    from services.osm_service import get_cache_info
+
+    info = get_cache_info()
+    assert info["entries"] == len(info["keys"])
+
+
+# ---------------------------------------------------------------------------
 # Future Pyrosm Tests
 # ---------------------------------------------------------------------------
 # Pyrosm extraction tests (using a tiny sample .pbf) would go here.

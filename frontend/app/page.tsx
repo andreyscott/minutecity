@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import dynamic from "next/dynamic";
 import { analyzeCity, AnalyzeResponse, AmenityType } from "@/lib/api";
 import { PRESET_CITIES, PresetCity } from "@/lib/utils";
@@ -12,8 +12,8 @@ import { AlertTriangle, X } from "lucide-react";
 const MapView = dynamic(() => import("@/components/MapView"), { ssr: false });
 
 const LOADING_STEPS = [
-  "Reading local OpenStreetMap data (nigeria-260809.osm.pbf)…",
-  "Parsing road network for area — first run takes ~5 min…",
+  "Reading local OpenStreetMap data…",
+  "Parsing road network — first run may take several minutes…",
   "Locating amenities in bounding box…",
   "Finding residential buildings…",
   "Computing 15-minute walk zones…",
@@ -32,6 +32,21 @@ export default function Home() {
   const [mapZoom, setMapZoom] = useState(PRESET_CITIES[0].zoom);
   const [showResults, setShowResults] = useState(false);
 
+  // Keep a ref to the loading-step interval so we can clear it if the
+  // component unmounts while an analysis is in-flight.
+  const stepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (stepIntervalRef.current !== null) {
+        clearInterval(stepIntervalRef.current);
+      }
+    };
+  }, []);
+
+  // NOTE: deps array is intentionally empty — all values used inside are either
+  // stable state-setter functions (guaranteed stable by React) or module-level
+  // constants, so no re-creation is needed across renders.
   const handleAnalyze = useCallback(
     async ({
       city,
@@ -51,10 +66,10 @@ export default function Home() {
       setMapCenter(city.center as [number, number]);
       setMapZoom(city.zoom);
 
-      // Simulate loading step messages
+      // Cycle through progress messages while waiting for the backend
       let stepIndex = 0;
       setLoadingStep(LOADING_STEPS[0]);
-      const stepInterval = setInterval(() => {
+      stepIntervalRef.current = setInterval(() => {
         stepIndex = Math.min(stepIndex + 1, LOADING_STEPS.length - 1);
         setLoadingStep(LOADING_STEPS[stepIndex]);
       }, 3000);
@@ -73,7 +88,10 @@ export default function Home() {
           err instanceof Error ? err.message : "Analysis failed. Please try again.";
         setError(message);
       } finally {
-        clearInterval(stepInterval);
+        if (stepIntervalRef.current !== null) {
+          clearInterval(stepIntervalRef.current);
+          stepIntervalRef.current = null;
+        }
         setIsLoading(false);
         setLoadingStep("");
       }

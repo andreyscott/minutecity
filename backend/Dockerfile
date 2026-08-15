@@ -46,7 +46,7 @@ COPY . .
 # If data/ does not exist locally, the build will succeed but a warning will be
 # logged at startup — download the file before building for production.
 RUN mkdir -p /app/data
-# COPY data/ /app/data/   # uncomment once you have a .pbf file locally
+COPY data/ /app/data/
 
 # ─── Port ─────────────────────────────────────────────────────────────────────
 EXPOSE 8000
@@ -58,4 +58,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 # ─── Start ────────────────────────────────────────────────────────────────────
 # 2 workers: loading a large PBF file per worker doubles memory use.
 # For 2GB containers: 2 workers is the safe default. Use 1 for 1GB containers.
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

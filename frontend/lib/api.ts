@@ -9,6 +9,18 @@
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
+// ─── AbortSignal polyfill ─────────────────────────────────────────────────────
+// AbortSignal.timeout() is not available in Safari < 16.4. This helper
+// provides an equivalent using AbortController + setTimeout.
+function abortSignalTimeout(ms: number): AbortSignal {
+  if (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
+    return AbortSignal.timeout(ms);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new DOMException("TimeoutError", "TimeoutError")), ms);
+  return controller.signal;
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type AmenityType =
@@ -85,18 +97,29 @@ async function fetchWithRetry(
   let delay = BASE_DELAY_MS;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const res = await fetch(url, init);
+    try {
+      const res = await fetch(url, init);
 
-    // 4xx errors are not retryable — surface immediately
-    if (res.ok || res.status < 500) {
-      return res;
-    }
+      // 4xx errors are not retryable — surface immediately
+      if (res.ok || res.status < 500) {
+        return res;
+      }
 
-    if (attempt < retries) {
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      delay *= 2;
-    } else {
-      return res; // return the final failing response for the caller to handle
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay *= 2;
+      } else {
+        return res; // return the final failing response for the caller to handle
+      }
+    } catch (err) {
+      // Network-level errors (e.g. connection refused, DNS failure) are retried
+      // just like 5xx responses. On the last attempt we rethrow.
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay *= 2;
+      } else {
+        throw err;
+      }
     }
   }
 
@@ -118,7 +141,7 @@ export async function analyzeCity(req: AnalyzeRequest): Promise<AnalyzeResponse>
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
-      signal: AbortSignal.timeout(600_000), // 10 min — first PBF parse can take ~5 min
+      signal: abortSignalTimeout(600_000), // 10 min — first PBF parse can take ~5 min
     }
   );
 
@@ -138,7 +161,7 @@ export async function analyzeCity(req: AnalyzeRequest): Promise<AnalyzeResponse>
 export async function checkHealth(): Promise<boolean> {
   try {
     const res = await fetch(`${API_BASE}/health`, {
-      signal: AbortSignal.timeout(5_000),
+      signal: abortSignalTimeout(5_000),
     });
     return res.ok;
   } catch {

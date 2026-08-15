@@ -69,3 +69,5 @@ coverage/
 backend/data/*.osm.pbf
 backend/data/*.osm
 *.pbf
+nigeria-latest.osm.pbf
+nigeria-260809.osm.pbf

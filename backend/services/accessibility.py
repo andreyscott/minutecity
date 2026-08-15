@@ -75,14 +75,19 @@ def _isochrone_polygon(G: Any, center_node: int, walk_dist_m: float) -> Polygon 
     """Compute the convex hull of all nodes reachable within *walk_dist_m* metres
     from *center_node* along network edges.
 
-    Returns None when fewer than 3 nodes are reachable (degenerate hull).
+    Returns None when fewer than 3 nodes are reachable (degenerate hull) or when
+    the hull degenerates to a LineString/Point (e.g. colinear nodes).
     """
     try:
         sub = nx.ego_graph(G, center_node, radius=walk_dist_m, distance="length")
         if len(sub.nodes) < 3:
             return None
         node_data = np.array([(d["x"], d["y"]) for _, d in sub.nodes(data=True)])
-        return MultiPoint(node_data).convex_hull
+        hull = MultiPoint(node_data).convex_hull
+        # convex_hull of colinear points returns a LineString, not a Polygon
+        if not isinstance(hull, Polygon):
+            return None
+        return hull
     except Exception as exc:
         logger.debug("Isochrone failed for node %s: %s", center_node, exc)
         return None
@@ -140,6 +145,11 @@ def _compute_accessibility_sync(
         _, nearest_indices = kd_tree.query(coords)
         center_nodes = [node_ids[i] for i in nearest_indices]
 
+        # Pre-check which optional columns exist in the GDF to avoid AttributeError.
+        # itertuples renames columns that clash with Python builtins (e.g. 'type' → '_5');
+        # we guard every optional field with getattr so missing columns are handled cleanly.
+        has_name_col = "name" in valid_amenities.columns
+
         # itertuples is 5–10× faster than iterrows for large frames
         for row, center_node in zip(valid_amenities.itertuples(index=True), center_nodes):
             idx = row.Index
@@ -150,7 +160,7 @@ def _compute_accessibility_sync(
                     isochrone_polygons.append(poly)
 
                 # Amenity GeoJSON feature — extract optional fields safely
-                name_val = getattr(row, "name", None)
+                name_val = getattr(row, "name", None) if has_name_col else None
                 props: dict[str, Any] = {
                     "amenity_id": str(idx),
                     "name": name_val if (name_val and not (isinstance(name_val, float) and np.isnan(name_val))) else "Unknown",
@@ -202,7 +212,12 @@ def _compute_accessibility_sync(
                 crs="EPSG:4326",
             )
             joined = centroids_gdf.sjoin(iso_gdf, how="left", predicate="within")
-            covered_mask: pd.Series = ~joined["index_right"].isna()
+            # sjoin can produce duplicate rows when a centroid falls inside multiple
+            # isochrone sub-polygons. Drop duplicates keyed on the left-hand index
+            # (orig_idx) and reset so the mask aligns positionally with residential_gdf.
+            joined_deduped = joined[~joined.index.duplicated(keep="first")]
+            covered_mask: pd.Series = ~joined_deduped["index_right"].isna()
+            covered_mask = covered_mask.reset_index(drop=True)
             covered_residential = int(covered_mask.sum())
         else:
             covered_mask = pd.Series([False] * total_residential)

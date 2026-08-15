@@ -5,7 +5,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from services.osm_service import fetch_osm_data
 from services.accessibility import compute_accessibility
@@ -123,6 +123,10 @@ def _score_to_grade(score: float) -> str:
 
     Thresholds:
         A ≥ 90 | B ≥ 80 | C ≥ 70 | D ≥ 60 | F < 60
+
+    Note: comparison is against the raw float before rounding, so a score of
+    89.95 (which displays as 90.0) still receives a 'B'. This is intentional
+    — the grade reflects the actual computed value, not the displayed one.
     """
     if score >= 90:
         return "A"
@@ -205,7 +209,7 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             cached=cached,
         )
 
-    except ValueError as exc:
+    except (ValueError, ValidationError) as exc:
         logger.warning("Validation error: %s", exc)
         raise HTTPException(status_code=422, detail=str(exc))
     except FileNotFoundError as exc:

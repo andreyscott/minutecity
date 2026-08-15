@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from main import app
 from tests.test_accessibility import _generate_mock_data
 
-client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def mock_fetch_osm_data():
@@ -189,3 +188,25 @@ def test_analyze_summary_fields():
         assert isinstance(summary[f], (int, float)), f"{f} should be numeric"
     for f in str_fields:
         assert isinstance(summary[f], str), f"{f} should be str"
+
+
+def test_analyze_elapsed_ms_non_negative():
+    """elapsed_ms must be a non-negative integer."""
+    res = client.post("/analyze", json=VALID_PAYLOAD)
+    assert res.status_code == 200
+    elapsed = res.json()["elapsed_ms"]
+    assert isinstance(elapsed, int)
+    assert elapsed >= 0
+
+
+def test_cache_info_endpoint():
+    """GET /cache-info must return a valid cache state dict."""
+    res = client.get("/cache-info")
+    assert res.status_code == 200
+    body = res.json()
+    assert "entries" in body
+    assert "max_entries" in body
+    assert "keys" in body
+    assert isinstance(body["entries"], int)
+    assert isinstance(body["max_entries"], int)
+    assert isinstance(body["keys"], list)

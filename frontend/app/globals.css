@@ -1,3 +1,4 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 
 :root {
@@ -51,6 +52,8 @@ body {
 }
 
 /* Mapbox overrides */
+/* NOTE: Hiding the Mapbox logo may violate the Mapbox ToS on paid plans.
+   Verify your plan's attribution requirements before deploying to production. */
 .mapboxgl-ctrl-logo {
   display: none !important;
 }

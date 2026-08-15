@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { AmenityType } from "@/lib/api";
 import { PRESET_CITIES, AMENITY_OPTIONS, cn, PresetCity } from "@/lib/utils";
 import { MapPin, Zap, Info, ChevronDown } from "lucide-react";
@@ -27,6 +27,24 @@ export default function ControlPanel({
   const [walkMinutes, setWalkMinutes] = useState(15);
   const [cityOpen, setCityOpen] = useState(false);
   const [amenityOpen, setAmenityOpen] = useState(false);
+
+  // Refs for the dropdown wrappers — used to detect outside clicks
+  const cityRef = useRef<HTMLDivElement>(null);
+  const amenityRef = useRef<HTMLDivElement>(null);
+
+  // Close dropdowns when clicking outside either one
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (cityRef.current && !cityRef.current.contains(e.target as Node)) {
+        setCityOpen(false);
+      }
+      if (amenityRef.current && !amenityRef.current.contains(e.target as Node)) {
+        setAmenityOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
 
   const selectedAmenityLabel =
     AMENITY_OPTIONS.find((a) => a.value === selectedAmenity)?.label ?? "Select";
@@ -80,10 +98,13 @@ export default function ControlPanel({
             <MapPin size={12} />
             City
           </label>
-          <div className="relative">
+          <div className="relative" ref={cityRef}>
             <button
               id="city-selector"
               onClick={() => { setCityOpen(!cityOpen); setAmenityOpen(false); }}
+              onKeyDown={(e) => { if (e.key === "Escape") setCityOpen(false); }}
+              aria-expanded={cityOpen}
+              aria-haspopup="listbox"
               className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm text-left transition-all"
               style={{
                 background: "hsl(222 47% 11%)",
@@ -148,10 +169,13 @@ export default function ControlPanel({
             <Zap size={12} />
             Amenity Type
           </label>
-          <div className="relative">
+          <div className="relative" ref={amenityRef}>
             <button
               id="amenity-selector"
               onClick={() => { setAmenityOpen(!amenityOpen); setCityOpen(false); }}
+              onKeyDown={(e) => { if (e.key === "Escape") setAmenityOpen(false); }}
+              aria-expanded={amenityOpen}
+              aria-haspopup="listbox"
               className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm text-left transition-all"
               style={{
                 background: "hsl(222 47% 11%)",
@@ -252,7 +276,7 @@ export default function ControlPanel({
             The score shows what percentage of residential buildings fall within a{" "}
             <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>{" "}
             of any {AMENITY_OPTIONS.find(a => a.value === selectedAmenity)?.label.split(" ")[1]?.toLowerCase() ?? "amenity"}.
-            Data is parsed from a local Nigeria OSM file.
+            Data is parsed locally from an OSM file.
           </p>
         </div>
 
@@ -266,7 +290,7 @@ export default function ControlPanel({
         >
           <Info size={14} className="shrink-0 mt-0.5" style={{ color: "hsl(38 92% 50%)" }} />
           <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
-            <strong style={{ color: "hsl(38 92% 70%)" }}>First analysis takes ~5 min</strong> while the 677 MB Nigeria PBF file is parsed.
+            <strong style={{ color: "hsl(38 92% 70%)" }}>First analysis takes roughly a minute</strong> while the regional PBF file is parsed.
             {" "}Repeat queries for the same city are instant ⚡
           </p>
         </div>

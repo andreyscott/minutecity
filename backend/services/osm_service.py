@@ -19,6 +19,7 @@ Performance design:
 """
 
 import asyncio
+import atexit
 import logging
 import os
 import threading
@@ -133,13 +134,36 @@ def _extract_residential(osm: OSM) -> gpd.GeoDataFrame:
 # Parallel extraction orchestrator
 # ---------------------------------------------------------------------------
 
-# Dedicated executor so PBF work doesn't compete with the default asyncio pool.
-# The same pool is reused for the three parallel OSM extractions on every
-# cache-miss, avoiding the overhead of creating/destroying a pool per request.
+# ---------------------------------------------------------------------------
+# Thread pools
+# ---------------------------------------------------------------------------
+
+# _PBF_EXECUTOR runs the three parallel OSM extractions (graph / amenities /
+# buildings). Keeping it separate from the orchestrator means sub-tasks always
+# have slots available, preventing the deadlock that occurred when
+# _extract_all_sync ran *inside* the same pool it submitted work to.
 _PBF_EXECUTOR = ThreadPoolExecutor(
-    max_workers=6,          # 3 for OSM extractions + headroom for prewarm / overlapping requests
+    max_workers=6,           # 3 sub-tasks × up to 2 concurrent parses
     thread_name_prefix="pbf-worker",
 )
+
+# _PARSE_ORCHESTRATOR is a tiny pool that runs _extract_all_sync itself.
+# It only blocks waiting for sub-task futures — never occupying sub-task slots.
+_PARSE_ORCHESTRATOR = ThreadPoolExecutor(
+    max_workers=2,           # allow 2 concurrent parse orchestrations
+    thread_name_prefix="pbf-orchestrator",
+)
+
+# Semaphore: cap the number of concurrent PBF parses at 2.
+# A third simultaneous request will block here (holding no executor slots)
+# rather than causing thread starvation inside the pools.
+_PARSE_SEMAPHORE = threading.Semaphore(2)
+
+_IN_PROGRESS: dict[tuple, threading.Event] = {}
+
+# Cleanly drain both executors on process exit so no threads are orphaned.
+atexit.register(lambda: _PBF_EXECUTOR.shutdown(wait=False))
+atexit.register(lambda: _PARSE_ORCHESTRATOR.shutdown(wait=False))
 
 
 def _extract_all_sync(
@@ -150,53 +174,82 @@ def _extract_all_sync(
     """Parse the PBF file and return (result_dict, cache_hit).
 
     The three pyrosm queries run in parallel using the shared _PBF_EXECUTOR,
-    which cuts wall-clock time by ~40–60 % on multi-core machines.
+    which cuts wall-clock time by ~40-60 % on multi-core machines.
 
-    Thundering-herd protection: a second concurrent request for the same cold
-    key acquires the lock *after* the first has already stored the result, so
-    it returns the cached value without re-parsing.
+    Thread-safety:
+      - _PARSE_SEMAPHORE caps concurrent parses at 2, so a third request
+        blocks here (holding no executor slots) instead of causing starvation.
+      - Thundering-herd guard: requests for a key that is currently being
+        parsed will wait on a threading.Event instead of starting a duplicate
+        parse.
     """
     key = _cache_key(bbox, amenity)
 
-    # Fast path — serve from cache (lock held only for the dict lookup)
     with _CACHE_LOCK:
         if key in _CACHE:
             logger.info("Cache HIT  %s", key)
             _CACHE.move_to_end(key)        # mark as most-recently-used
             return _CACHE[key], True
 
-    logger.info("Cache MISS %s — parsing PBF...", key)
-    left, bottom, right, top = bbox
-    osm = OSM(pbf_path, bounding_box=[left, bottom, right, top])
+        # Thundering-herd guard: if someone else is already parsing this key,
+        # get their event to wait on.
+        if key in _IN_PROGRESS:
+            event = _IN_PROGRESS[key]
+            wait_for_parse = True
+        else:
+            event = threading.Event()
+            _IN_PROGRESS[key] = event
+            wait_for_parse = False
 
-    # Submit the three independent extractions to the shared pool
-    future_graph:     Future[nx.MultiDiGraph]   = _PBF_EXECUTOR.submit(_extract_graph, osm)
-    future_amenities: Future[gpd.GeoDataFrame]  = _PBF_EXECUTOR.submit(_extract_amenities, osm, amenity)
-    future_buildings: Future[gpd.GeoDataFrame]  = _PBF_EXECUTOR.submit(_extract_residential, osm)
+    # If another thread is parsing our key, just wait for it to finish
+    if wait_for_parse:
+        logger.info("Cache MISS %s — waiting for in-progress parse to finish...", key)
+        event.wait()
+        with _CACHE_LOCK:
+            if key in _CACHE:
+                logger.info("Cache HIT (post-wait) %s", key)
+                _CACHE.move_to_end(key)
+                return _CACHE[key], True
+        # If the other thread failed and didn't cache, we recursively retry
+        return _extract_all_sync(bbox, amenity, pbf_path)
 
-    graph           = future_graph.result()
-    amenities_gdf   = future_amenities.result()
-    residential_gdf = future_buildings.result()
+    # We are the designated parser for this key.
+    try:
+        # Throttle: block here if 2 different parses are already in progress.
+        logger.info("Cache MISS %s — waiting for parse slot...", key)
+        with _PARSE_SEMAPHORE:
+            logger.info("Parsing PBF for %s...", key)
+            left, bottom, right, top = bbox
+            osm = OSM(pbf_path, bounding_box=[left, bottom, right, top])
 
-    result: dict[str, Any] = {
-        "graph":           graph,
-        "amenities_gdf":   amenities_gdf,
-        "residential_gdf": residential_gdf,
-    }
+            # Submit the three independent extractions to _PBF_EXECUTOR.
+            future_graph:     Future[nx.MultiDiGraph]  = _PBF_EXECUTOR.submit(_extract_graph, osm)
+            future_amenities: Future[gpd.GeoDataFrame] = _PBF_EXECUTOR.submit(_extract_amenities, osm, amenity)
+            future_buildings: Future[gpd.GeoDataFrame] = _PBF_EXECUTOR.submit(_extract_residential, osm)
 
-    # Thundering-herd guard: re-check inside the lock before storing.
-    # A parallel request that already computed the same key will have stored
-    # it by now — use that value and let GC collect our duplicate.
-    with _CACHE_LOCK:
-        if key in _CACHE:
-            logger.info("Cache HIT (race-resolved) %s", key)
-            _CACHE.move_to_end(key)
-            return _CACHE[key], True
-        _evict_lru()
-        _CACHE[key] = result
-        logger.info("Cached key=%s  (total cached: %d)", key, len(_CACHE))
+            graph           = future_graph.result()
+            amenities_gdf   = future_amenities.result()
+            residential_gdf = future_buildings.result()
 
-    return result, False
+            result: dict[str, Any] = {
+                "graph":           graph,
+                "amenities_gdf":   amenities_gdf,
+                "residential_gdf": residential_gdf,
+            }
+
+            with _CACHE_LOCK:
+                _evict_lru()
+                _CACHE[key] = result
+                logger.info("Cached key=%s  (total cached: %d)", key, len(_CACHE))
+
+        return result, False
+
+    finally:
+        # Always clean up the event and wake up any waiting threads, even on error
+        with _CACHE_LOCK:
+            if key in _IN_PROGRESS:
+                del _IN_PROGRESS[key]
+        event.set()
 
 
 # ---------------------------------------------------------------------------
@@ -214,17 +267,28 @@ async def fetch_osm_data(
         (osm_data, cached) — osm_data contains graph/amenities/residential;
         cached is True when the result was served from the in-process cache.
 
-    First call for a new (bbox, amenity) pair is slow (PBF I/O). Repeat calls
-    for the same or nearby area (within ~1.1 km) are served instantly.
+    Runs _extract_all_sync in _PARSE_ORCHESTRATOR (not _PBF_EXECUTOR) so the
+    orchestrator never consumes sub-task slots, preventing thread starvation.
     """
-    pbf_path = os.getenv("PBF_FILE_PATH", "data/greater-london-latest.osm.pbf")
+    min_lon = bbox[0]
+    if min_lon < 0:
+        pbf_path = "data/london-0.6,51.293_0.423,51.685.osm.pbf"
+    elif min_lon >= 3 and min_lon < 5:
+        pbf_path = "data/lagos.pbf"
+    elif min_lon >= 5 and min_lon < 7:
+        pbf_path = "data/edostate_4.84,6.043_6.884,7.295.osm.pbf"
+    elif min_lon >= 7:
+        pbf_path = "data/abuja_7.234,8.909_7.745,9.22.osm.pbf"
+    else:
+        pbf_path = os.getenv("PBF_FILE_PATH", "data/edostate_4.84,6.043_6.884,7.295.osm.pbf")
+
     if not os.path.exists(pbf_path):
         logger.error("PBF file not found: %s", pbf_path)
         raise FileNotFoundError(f"Missing OSM data file: {pbf_path}")
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
-        _PBF_EXECUTOR,
+        _PARSE_ORCHESTRATOR,
         partial(_extract_all_sync, bbox, amenity, pbf_path),
     )
 
@@ -232,8 +296,17 @@ async def fetch_osm_data(
 def get_cache_info() -> dict[str, Any]:
     """Return the current cache state for the /cache-info debug endpoint."""
     with _CACHE_LOCK:
+        entries = []
+        for key in _CACHE:
+            # key is a tuple: (minLon, minLat, maxLon, maxLat, amenity)
+            bbox_part = key[:4]
+            amenity_part = key[4] if len(key) > 4 else "unknown"
+            entries.append({
+                "bbox": list(bbox_part),
+                "amenity": amenity_part,
+            })
         return {
             "entries":     len(_CACHE),
             "max_entries": _CACHE_MAX,
-            "keys":        [str(k) for k in _CACHE],
+            "keys":        entries,
         }

@@ -17,6 +17,12 @@ const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
 export default function MapView({ result, center, zoom }: MapViewProps) {
   const mapContainer = useRef<HTMLDivElement>(null);
   const map = useRef<mapboxgl.Map | null>(null);
+  const activePopup = useRef<mapboxgl.Popup | null>(null);
+  // Store named handler references so we can pass them to m.off() correctly.
+  // Mapbox GL TS types require the exact function reference, not a layer-name string.
+  const clickHandlerRef = useRef<((e: mapboxgl.MapLayerMouseEvent) => void) | null>(null);
+  const enterHandlerRef = useRef<(() => void) | null>(null);
+  const leaveHandlerRef = useRef<(() => void) | null>(null);
   const [mapReady, setMapReady] = useState(false);
 
   // Initialize map
@@ -65,6 +71,10 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
 
     const { isochrone_geojson, amenity_geojson, residential_geojson, grade } = result;
     const color = gradeColor(grade);
+
+    // Remove any open popup from the previous analysis
+    activePopup.current?.remove();
+    activePopup.current = null;
 
     // --- Remove existing layers / sources ---
     const layersToRemove = [
@@ -170,17 +180,19 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
     });
 
     // Remove stale event handlers before registering new ones
-    m.off("click", "amenity-circle");
-    m.off("mouseenter", "amenity-circle");
-    m.off("mouseleave", "amenity-circle");
+    if (clickHandlerRef.current) m.off("click", "amenity-circle", clickHandlerRef.current);
+    if (enterHandlerRef.current) m.off("mouseenter", "amenity-circle", enterHandlerRef.current);
+    if (leaveHandlerRef.current) m.off("mouseleave", "amenity-circle", leaveHandlerRef.current);
 
-    // Popup on amenity click
-    m.on("click", "amenity-circle", (e) => {
+    // Define and store named handlers so they can be cleanly removed next render
+    clickHandlerRef.current = (e: mapboxgl.MapLayerMouseEvent) => {
       const feature = e.features?.[0];
       if (!feature) return;
       const name = (feature.properties?.name as string) ?? "Unnamed";
       const coords = (feature.geometry as GeoJSON.Point).coordinates as [number, number];
-      new mapboxgl.Popup({ className: "minutecity-popup", closeButton: true })
+      // Remove previous popup before showing a new one
+      activePopup.current?.remove();
+      activePopup.current = new mapboxgl.Popup({ className: "minutecity-popup", closeButton: true })
         .setLngLat(coords)
         .setHTML(
           `<div style="background:hsl(222 47% 10%);color:hsl(215 25% 92%);padding:8px 10px;border-radius:6px;font-size:12px;font-family:Inter,sans-serif;max-width:160px">
@@ -188,22 +200,27 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
           </div>`
         )
         .addTo(m);
-    });
+    };
 
-    m.on("mouseenter", "amenity-circle", () => {
-      m.getCanvas().style.cursor = "pointer";
-    });
-    m.on("mouseleave", "amenity-circle", () => {
-      m.getCanvas().style.cursor = "";
-    });
+    enterHandlerRef.current = () => { m.getCanvas().style.cursor = "pointer"; };
+    leaveHandlerRef.current = () => { m.getCanvas().style.cursor = ""; };
 
-    // Fit map to isochrone bounds
+    // Popup on amenity click
+    m.on("click", "amenity-circle", clickHandlerRef.current);
+    m.on("mouseenter", "amenity-circle", enterHandlerRef.current);
+    m.on("mouseleave", "amenity-circle", leaveHandlerRef.current);
+
+    // Fit map to isochrone bounds (handles both Polygon and MultiPolygon)
     if (isochrone_geojson.features.length > 0) {
       const bounds = new mapboxgl.LngLatBounds();
       isochrone_geojson.features.forEach((f) => {
         if (f.geometry.type === "Polygon") {
           f.geometry.coordinates[0].forEach(([lng, lat]) =>
             bounds.extend([lng, lat])
+          );
+        } else if (f.geometry.type === "MultiPolygon") {
+          f.geometry.coordinates.forEach((polygon) =>
+            polygon[0].forEach(([lng, lat]) => bounds.extend([lng, lat]))
           );
         }
       });
@@ -219,7 +236,7 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
 
   return (
     <div className="relative flex-1 h-full">
-      <div ref={mapContainer} className="w-full h-full" id="map-container" />
+      <div ref={mapContainer} className="w-full h-full" id="map-container" aria-label="Walkability analysis map" />
 
       {/* No token warning */}
       {!MAPBOX_TOKEN && (
