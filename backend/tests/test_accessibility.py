@@ -317,3 +317,60 @@ def test_compute_accessibility_async_wrapper():
     result = asyncio.run(_run())
     assert "coverage_pct" in result
     assert "isochrone_geojson" in result
+
+
+# ---------------------------------------------------------------------------
+# WalkNetwork — sparse Dijkstra must match NetworkX ego_graph
+# ---------------------------------------------------------------------------
+
+
+def test_walk_network_keeps_shortest_parallel_edge():
+    from services.accessibility import WalkNetwork
+
+    G = nx.MultiDiGraph()
+    G.add_node("a", x=0.0, y=0.0)
+    G.add_node("b", x=1.0, y=0.0)
+    G.add_edge("a", "b", length=500)
+    G.add_edge("a", "b", length=100)  # parallel, shorter
+    net = WalkNetwork.from_graph(G)
+    assert net.adjacency[0, 1] == 100
+
+
+def test_isochrones_match_networkx_ego_graph():
+    """Reachable node sets from csgraph Dijkstra equal NetworkX's ego_graph."""
+    import numpy as np
+    from scipy.sparse.csgraph import dijkstra
+
+    from services.accessibility import WalkNetwork
+
+    rng = np.random.default_rng(42)
+    G = nx.MultiDiGraph()
+    n = 300
+    for i in range(n):
+        G.add_node(i, x=float(rng.random()), y=float(rng.random()))
+    for _ in range(1200):
+        u, v = (int(x) for x in rng.integers(0, n, size=2))
+        G.add_edge(u, v, length=float(rng.uniform(10, 300)))
+
+    net = WalkNetwork.from_graph(G)
+    sources = np.array([0, 17, 123])
+    dist = dijkstra(net.adjacency, directed=True, indices=sources, limit=700.0)
+    for row, src in zip(dist, sources):
+        expected = set(nx.ego_graph(G, int(src), radius=700.0, distance="length").nodes)
+        actual = {int(net.node_ids[i]) for i in np.flatnonzero(np.isfinite(row))}
+        assert actual == expected
+
+
+def test_compute_accessibility_accepts_prebuilt_network():
+    from services.accessibility import WalkNetwork
+
+    bbox = (-0.1126, 51.5027, -0.0926, 51.5227)
+    data = _generate_mock_data(bbox, "hospital")
+    from_graph = _compute_accessibility_sync(
+        data["graph"], data["amenities_gdf"], data["residential_gdf"], 5.0, 15, bbox
+    )
+    from_net = _compute_accessibility_sync(
+        WalkNetwork.from_graph(data["graph"]),
+        data["amenities_gdf"], data["residential_gdf"], 5.0, 15, bbox,
+    )
+    assert from_graph == from_net

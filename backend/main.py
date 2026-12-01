@@ -9,14 +9,17 @@ import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
-from routers import analyze
-from services.osm_service import get_cache_info, fetch_osm_data
-
+# Load .env before importing services: they read their settings at import time.
 load_dotenv()
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+from routers import analyze  # noqa: E402
+from services.osm_service import get_cache_info, get_regions, prewarm  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -29,46 +32,48 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Lagos preset by default. Separate several bboxes with ";".
+DEFAULT_PREWARM = "3.355,6.43,3.455,6.51"
+
+
+def _parse_bboxes(raw: str) -> list[tuple[float, float, float, float]]:
+    bboxes = []
+    for chunk in raw.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            values = tuple(float(v) for v in chunk.split(","))
+        except ValueError:
+            logger.warning("Ignoring malformed pre-warm bbox %r", chunk)
+            continue
+        if len(values) == 4:
+            bboxes.append(values)  # type: ignore[arg-type]
+        else:
+            logger.warning("Ignoring malformed pre-warm bbox %r", chunk)
+    return bboxes
+
 
 # ---------------------------------------------------------------------------
 # Lifespan (startup / shutdown hooks)
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: verify PBF file exists and pre-warm the cache in the background."""
-    pbf_path = os.getenv("PBF_FILE_PATH", "data/lagos.pbf")
-    if os.path.exists(pbf_path):
-        size_mb = os.path.getsize(pbf_path) / (1024 * 1024)
-        logger.info("PBF data file found: %s (%.1f MB)", pbf_path, size_mb)
-
-        # Pre-warm the cache for the default Lagos bbox so the first user
-        # request is served from cache rather than triggering a cold parse.
-        default_bbox = tuple(
-            float(v) for v in
-            os.getenv("PREWARM_BBOX", "3.355,6.43,3.455,6.51").split(",")
-        )
-        default_amenity = os.getenv("PREWARM_AMENITY", "hospital")
-
-        async def _prewarm():
-            try:
-                logger.info(
-                    "Pre-warming cache: bbox=%s amenity=%s",
-                    default_bbox, default_amenity,
-                )
-                await fetch_osm_data(bbox=default_bbox, amenity=default_amenity)  # type: ignore[arg-type]
-                logger.info("Cache pre-warm complete.")
-            except Exception as exc:
-                logger.warning("Cache pre-warm failed (non-fatal): %s", exc)
-
-        asyncio.create_task(_prewarm())
-    else:
+    """Startup: discover PBF regions and pre-warm the cache in the background."""
+    regions = get_regions()
+    if not regions:
         logger.warning(
-            "PBF data file NOT found at '%s'. "
-            "Download a regional extract from https://download.geofabrik.de/ "
-            "and set PBF_FILE_PATH in your .env file.",
-            pbf_path,
+            "No .pbf files found in the data directory. Download a regional "
+            "extract from https://download.geofabrik.de/ into backend/data/."
         )
+
+    # PREWARM_BBOXES (";"-separated) supersedes the older single PREWARM_BBOX.
+    raw = os.getenv("PREWARM_BBOXES") or os.getenv("PREWARM_BBOX") or DEFAULT_PREWARM
+    bboxes = _parse_bboxes(raw) if raw.lower() not in ("", "0", "none", "off") else []
+    task = asyncio.create_task(prewarm(bboxes)) if regions and bboxes else None
     yield
+    if task is not None and not task.done():
+        task.cancel()
     logger.info("Shutting down.")
 
 
@@ -105,6 +110,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# GeoJSON compresses ~5-10x; this matters most for large building layers.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 # ---------------------------------------------------------------------------
 # Routers
 # ---------------------------------------------------------------------------
@@ -122,8 +130,16 @@ async def health():
 
 @app.get("/cache-info", tags=["Health"])
 async def cache_info():
-    """Return the current state of the in-process PBF result cache."""
+    """Return the current state of the area cache (memory and disk)."""
     return JSONResponse(get_cache_info())
+
+
+@app.get("/regions", tags=["Health"])
+async def regions():
+    """List the regions that have local OSM data, with their coverage bbox."""
+    return JSONResponse(
+        [{"name": r.name, "bbox": list(r.bounds)} for r in get_regions()]
+    )
 
 
 @app.get("/", tags=["Health"])
@@ -134,5 +150,6 @@ async def root():
             "version": "1.0.0",
             "docs": "/docs",
             "health": "/health",
+            "regions": "/regions",
         }
     )

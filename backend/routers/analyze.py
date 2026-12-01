@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from services.osm_service import fetch_osm_data
+from services.osm_service import RegionNotCoveredError, fetch_osm_data
 from services.accessibility import compute_accessibility
 
 logger = logging.getLogger(__name__)
@@ -144,18 +144,19 @@ def _score_to_grade(score: float) -> str:
     response_model=AnalyzeResponse,
     summary="Analyze 15-minute walkability",
     description=(
-        "Given a bounding box and amenity type, parses a local OpenStreetMap "
-        "PBF file to compute 15-minute walking isochrones from each amenity, "
-        "and returns an accessibility score representing the percentage of "
-        "residential buildings within walking distance."
+        "Given a bounding box and amenity type, loads the street network, "
+        "amenities and residential buildings for the area from a local "
+        "OpenStreetMap PBF extract (cached after the first parse), computes "
+        "walking isochrones from each amenity, and returns an accessibility "
+        "score: the percentage of residential buildings within walking distance."
     ),
 )
 async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
     """Main analysis endpoint.
 
-    Parses the local .osm.pbf file for the requested bounding box (results
-    are cached in-process after the first parse), computes walking isochrones
-    from each amenity, and returns an accessibility score.
+    Loads the area's OSM data (memory cache → disk cache → PBF parse),
+    computes walking isochrones from each amenity, and returns an
+    accessibility score.
     """
     min_lon, min_lat, max_lon, max_lat = request.bbox
     bbox = (min_lon, min_lat, max_lon, max_lat)
@@ -209,6 +210,9 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             cached=cached,
         )
 
+    except RegionNotCoveredError as exc:
+        logger.warning("Region not covered: %s", exc)
+        raise HTTPException(status_code=404, detail=str(exc))
     except (ValueError, ValidationError) as exc:
         logger.warning("Validation error: %s", exc)
         raise HTTPException(status_code=422, detail=str(exc))
@@ -226,7 +230,8 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
         )
     except Exception as exc:
         logger.exception("Unexpected error during analysis")
+        # Details go to the server log, not to the client.
         raise HTTPException(
             status_code=500,
-            detail=f"Analysis failed: {exc}",
+            detail="Analysis failed due to an internal error. Please try again.",
         )

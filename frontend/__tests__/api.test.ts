@@ -111,6 +111,28 @@ describe("analyzeCity", () => {
     expect(global.fetch).toHaveBeenCalledTimes(3);
   });
 
+  it("does not retry a 504 gateway timeout", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      mockResponse({ detail: "Data extraction timed out." }, 504)
+    );
+
+    await expect(analyzeCity(VALID_REQUEST)).rejects.toMatchObject({ status: 504 });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry when the caller aborts", async () => {
+    (global.fetch as jest.Mock).mockRejectedValueOnce(
+      new DOMException("The operation was aborted.", "AbortError")
+    );
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      analyzeCity(VALID_REQUEST, { signal: controller.signal })
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("sends the correct Content-Type header", async () => {
     (global.fetch as jest.Mock).mockResolvedValueOnce(mockResponse(MOCK_RESPONSE, 200));
 

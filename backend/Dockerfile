@@ -48,6 +48,16 @@ COPY . .
 RUN mkdir -p /app/data
 COPY data/ /app/data/
 
+# ─── Bake the OSM area cache ──────────────────────────────────────────────────
+# Parsing a PBF takes ~1 min per city. Doing it here, at build time, means no
+# user ever waits for it: containers start with the preset cities already in
+# /app/cache and load them in well under a second. Disable with
+#   docker build --build-arg BAKE_OSM_CACHE=0 .
+# A failed bake is non-fatal — those areas are parsed on first request instead.
+ARG BAKE_OSM_CACHE=1
+ENV OSM_CACHE_DIR=/app/cache
+RUN if [ "$BAKE_OSM_CACHE" = "1" ]; then       python -m scripts.build_cache       || echo "WARNING: OSM cache bake failed; areas will be parsed on first request";     fi
+
 # ─── Port ─────────────────────────────────────────────────────────────────────
 EXPOSE 8000
 
@@ -56,6 +66,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
 # ─── Start ────────────────────────────────────────────────────────────────────
-# 2 workers: loading a large PBF file per worker doubles memory use.
-# For 2GB containers: 2 workers is the safe default. Use 1 for 1GB containers.
+# 1 worker: the area cache and single-flight parsing live in-process, and each
+# extra worker would hold its own copy of every cached area in memory.
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
