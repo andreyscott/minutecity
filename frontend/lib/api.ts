@@ -9,7 +9,7 @@
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-// ─── AbortSignal polyfill ─────────────────────────────────────────────────────
+// ─── AbortSignal helpers ──────────────────────────────────────────────────────
 // AbortSignal.timeout() is not available in Safari < 16.4. This helper
 // provides an equivalent using AbortController + setTimeout.
 function abortSignalTimeout(ms: number): AbortSignal {
@@ -19,6 +19,29 @@ function abortSignalTimeout(ms: number): AbortSignal {
   const controller = new AbortController();
   setTimeout(() => controller.abort(new DOMException("TimeoutError", "TimeoutError")), ms);
   return controller.signal;
+}
+
+/** Abort when *either* signal aborts (AbortSignal.any is too new to rely on). */
+function anySignal(a: AbortSignal, b?: AbortSignal): AbortSignal {
+  if (!b) return a;
+  const controller = new AbortController();
+  const forward = (s: AbortSignal) => () => controller.abort(s.reason);
+  for (const s of [a, b]) {
+    if (s.aborted) {
+      controller.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", forward(s), { once: true });
+  }
+  return controller.signal;
+}
+
+/** True for errors caused by an aborted or timed-out request. */
+export function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof DOMException &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -100,8 +123,10 @@ async function fetchWithRetry(
     try {
       const res = await fetch(url, init);
 
-      // 4xx errors are not retryable — surface immediately
-      if (res.ok || res.status < 500) {
+      // 4xx errors are not retryable — surface immediately. Neither is a 504:
+      // the server already spent its whole time budget, so retrying would
+      // only make the user wait several times as long for the same failure.
+      if (res.ok || res.status < 500 || res.status === 504) {
         return res;
       }
 
@@ -113,8 +138,9 @@ async function fetchWithRetry(
       }
     } catch (err) {
       // Network-level errors (e.g. connection refused, DNS failure) are retried
-      // just like 5xx responses. On the last attempt we rethrow.
-      if (attempt < retries) {
+      // just like 5xx responses. Aborts/timeouts are deliberate — never retry.
+      // On the last attempt we rethrow.
+      if (attempt < retries && !isAbortError(err)) {
         await new Promise((resolve) => setTimeout(resolve, delay));
         delay *= 2;
       } else {
@@ -134,14 +160,19 @@ async function fetchWithRetry(
  *
  * @throws `ApiRequestError` if the server returns a non-2xx status.
  */
-export async function analyzeCity(req: AnalyzeRequest): Promise<AnalyzeResponse> {
+export async function analyzeCity(
+  req: AnalyzeRequest,
+  options: { signal?: AbortSignal } = {}
+): Promise<AnalyzeResponse> {
   const res = await fetchWithRetry(
     `${API_BASE}/analyze`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
-      signal: abortSignalTimeout(600_000), // 10 min — first PBF parse can take ~5 min
+      // 5 min ceiling — a cold parse of a new area takes ~1 min; cached areas
+      // return in about a second. `options.signal` lets callers cancel.
+      signal: anySignal(abortSignalTimeout(300_000), options.signal),
     }
   );
 

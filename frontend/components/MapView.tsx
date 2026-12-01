@@ -188,17 +188,24 @@ export default function MapView({ result, center, zoom }: MapViewProps) {
     clickHandlerRef.current = (e: mapboxgl.MapLayerMouseEvent) => {
       const feature = e.features?.[0];
       if (!feature) return;
-      const name = (feature.properties?.name as string) ?? "Unnamed";
+      const name = String(feature.properties?.name ?? "Unnamed");
       const coords = (feature.geometry as GeoJSON.Point).coordinates as [number, number];
+
+      // Build the popup with DOM APIs, not setHTML: names come from
+      // OpenStreetMap (user-editable), so interpolating them into HTML would
+      // let anyone who edits a map feature inject script into this page.
+      const content = document.createElement("div");
+      content.style.cssText =
+        "background:hsl(222 47% 10%);color:hsl(215 25% 92%);padding:8px 10px;border-radius:6px;font-size:12px;font-family:Inter,sans-serif;max-width:160px";
+      const title = document.createElement("strong");
+      title.textContent = name;
+      content.appendChild(title);
+
       // Remove previous popup before showing a new one
       activePopup.current?.remove();
       activePopup.current = new mapboxgl.Popup({ className: "minutecity-popup", closeButton: true })
         .setLngLat(coords)
-        .setHTML(
-          `<div style="background:hsl(222 47% 10%);color:hsl(215 25% 92%);padding:8px 10px;border-radius:6px;font-size:12px;font-family:Inter,sans-serif;max-width:160px">
-            <strong>${name}</strong>
-          </div>`
-        )
+        .setDOMContent(content)
         .addTo(m);
     };
 

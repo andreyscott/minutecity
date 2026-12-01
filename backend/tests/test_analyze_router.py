@@ -210,3 +210,21 @@ def test_cache_info_endpoint():
     assert isinstance(body["entries"], int)
     assert isinstance(body["max_entries"], int)
     assert isinstance(body["keys"], list)
+
+
+def test_analyze_region_not_covered_returns_404():
+    from services.osm_service import RegionNotCoveredError
+
+    async def _raise(bbox, amenity):
+        raise RegionNotCoveredError("No OpenStreetMap data is loaded for this area.")
+
+    with patch("routers.analyze.fetch_osm_data", side_effect=_raise):
+        res = client.post("/analyze", json=VALID_PAYLOAD)
+    assert res.status_code == 404
+    assert "No OpenStreetMap data" in res.json()["detail"]
+
+
+def test_regions_endpoint_lists_regions():
+    res = client.get("/regions")
+    assert res.status_code == 200
+    assert isinstance(res.json(), list)

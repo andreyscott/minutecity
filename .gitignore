@@ -70,3 +70,6 @@ coverage/
 # Explicitly allow the smaller lagos file to be baked into the repo
 !backend/data/lagos.pbf
 !lagos.pbf
+
+# Parsed OSM area cache (regenerated from backend/data/*.pbf)
+backend/cache/

@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useRef, useEffect } from "react";
 import dynamic from "next/dynamic";
-import { analyzeCity, AnalyzeResponse, AmenityType } from "@/lib/api";
+import { analyzeCity, AnalyzeResponse, AmenityType, isAbortError } from "@/lib/api";
 import { PRESET_CITIES, PresetCity } from "@/lib/utils";
 import ControlPanel from "@/components/ControlPanel";
 import ScoreCard from "@/components/ScoreCard";
@@ -11,9 +11,13 @@ import { AlertTriangle, X } from "lucide-react";
 // Dynamically import MapView to avoid SSR issues with mapbox-gl
 const MapView = dynamic(() => import("@/components/MapView"), { ssr: false });
 
+// Most recent results, keyed by request. Re-selecting a combination you have
+// already analysed is then instant and costs the backend nothing.
+const RESULT_CACHE_SIZE = 12;
+
 const LOADING_STEPS = [
-  "Reading local OpenStreetMap data…",
-  "Parsing road network — first run may take several minutes…",
+  "Loading OpenStreetMap data…",
+  "New area — parsing the road network (about a minute, once per area)…",
   "Locating amenities in bounding box…",
   "Finding residential buildings…",
   "Computing 15-minute walk zones…",
@@ -35,12 +39,16 @@ export default function Home() {
   // Keep a ref to the loading-step interval so we can clear it if the
   // component unmounts while an analysis is in-flight.
   const stepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // The in-flight request, so a newer analysis (or unmount) can cancel it.
+  const abortRef = useRef<AbortController | null>(null);
+  const resultCacheRef = useRef(new Map<string, AnalyzeResponse>());
 
   useEffect(() => {
     return () => {
       if (stepIntervalRef.current !== null) {
         clearInterval(stepIntervalRef.current);
       }
+      abortRef.current?.abort();
     };
   }, []);
 
@@ -57,14 +65,43 @@ export default function Home() {
       amenity: AmenityType;
       walkMinutes: number;
     }) => {
-      setIsLoading(true);
-      setError(null);
-      setResult(null);
-      setShowResults(false);
+      const request = {
+        bbox: city.bbox as [number, number, number, number],
+        amenity,
+        walk_minutes: walkMinutes,
+        walking_speed_kmh: 5.0,
+      };
+      const cacheKey = JSON.stringify(request);
 
+      // Cancel whatever was running before; only the latest request matters.
+      abortRef.current?.abort();
+      if (stepIntervalRef.current !== null) {
+        clearInterval(stepIntervalRef.current);
+        stepIntervalRef.current = null;
+      }
+
+      setError(null);
       // Fly map to selected city immediately
       setMapCenter(city.center as [number, number]);
       setMapZoom(city.zoom);
+
+      const cache = resultCacheRef.current;
+      const hit = cache.get(cacheKey);
+      if (hit) {
+        cache.delete(cacheKey); // re-insert to mark as most recently used
+        cache.set(cacheKey, hit);
+        setIsLoading(false);
+        setLoadingStep("");
+        setResult(hit);
+        setShowResults(true);
+        return;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setIsLoading(true);
+      setResult(null);
+      setShowResults(false);
 
       // Cycle through progress messages while waiting for the backend
       let stepIndex = 0;
@@ -75,25 +112,32 @@ export default function Home() {
       }, 3000);
 
       try {
-        const data = await analyzeCity({
-          bbox: city.bbox as [number, number, number, number],
-          amenity,
-          walk_minutes: walkMinutes,
-          walking_speed_kmh: 5.0,
-        });
+        const data = await analyzeCity(request, { signal: controller.signal });
+        cache.set(cacheKey, data);
+        if (cache.size > RESULT_CACHE_SIZE) {
+          cache.delete(cache.keys().next().value as string);
+        }
         setResult(data);
         setShowResults(true);
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : "Analysis failed. Please try again.";
+        if (controller.signal.aborted) return; // superseded — the newer request owns the UI
+        const message = isAbortError(err)
+          ? "The analysis took too long. Try a smaller area or try again shortly."
+          : err instanceof Error
+            ? err.message
+            : "Analysis failed. Please try again.";
         setError(message);
       } finally {
-        if (stepIntervalRef.current !== null) {
-          clearInterval(stepIntervalRef.current);
-          stepIntervalRef.current = null;
+        // Only the latest request may reset the loading state.
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          if (stepIntervalRef.current !== null) {
+            clearInterval(stepIntervalRef.current);
+            stepIntervalRef.current = null;
+          }
+          setIsLoading(false);
+          setLoadingStep("");
         }
-        setIsLoading(false);
-        setLoadingStep("");
       }
     },
     []

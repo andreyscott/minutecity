@@ -290,8 +290,8 @@ export default function ControlPanel({
         >
           <Info size={14} className="shrink-0 mt-0.5" style={{ color: "hsl(38 92% 50%)" }} />
           <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
-            <strong style={{ color: "hsl(38 92% 70%)" }}>First analysis takes roughly a minute</strong> while the regional PBF file is parsed.
-            {" "}Repeat queries for the same city are instant ⚡
+            <strong style={{ color: "hsl(38 92% 70%)" }}>A brand-new area can take about a minute</strong> while its OpenStreetMap data is parsed.
+            {" "}After that, every amenity type and walk time for that city is near-instant ⚡
           </p>
         </div>
 

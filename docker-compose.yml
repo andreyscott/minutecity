@@ -12,10 +12,11 @@ services:
       - PYTHONUNBUFFERED=1
       # Allow requests from the browser (running on the host machine)
       - CORS_ORIGINS=http://localhost:3000
-      - PBF_FILE_PATH=data/lagos.pbf
       - LOG_LEVEL=INFO
+      # Parsed areas are cached here; the volume keeps them across restarts.
+      - OSM_CACHE_DIR=/app/cache
     volumes:
-      - osmnx_cache:/app/cache
+      - osm_cache:/app/cache
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -45,7 +46,7 @@ services:
     restart: unless-stopped
 
 volumes:
-  osmnx_cache:
+  osm_cache:
     driver: local
 
 networks:

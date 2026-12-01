@@ -1,24 +1,30 @@
 """
 Accessibility Service
 =====================
-Computes 15-minute walking isochrones from a NetworkX graph and calculates
-what percentage of residential buildings fall within walking distance of
-the queried amenity type.
+Computes walking isochrones from a street network and calculates what
+percentage of residential buildings fall within walking distance of the
+queried amenity type.
 
-Performance optimizations:
-  - KDTree bulk query: all amenity centroids are looked up in a single
-    vectorised call instead of one-at-a-time, removing the Python loop overhead.
-  - Vectorised geom_type filter: uses ``gdf.geom_type == "Point"`` instead of
-    a Python ``apply`` lambda — purely C-level pandas operation.
-  - itertuples instead of iterrows: 5–10× faster for large DataFrames.
-  - Vectorised coverage check: uses GeoDataFrame.sjoin (spatial join) instead
-    of a Python lambda loop — O(n log n) instead of O(n).
-  - GeoJSON serialisation: calls shapely.geometry.mapping directly, avoiding
-    intermediate GeoDataFrame allocation.
+How it works
+------------
+1. The street network is held as a :class:`WalkNetwork` — a SciPy CSR
+   adjacency matrix (edge lengths in metres) plus a KD-tree over node
+   coordinates. It is built once per area and cached by ``osm_service``.
+2. Every amenity is snapped to its nearest network node (one vectorised
+   KD-tree query). Amenities that snap to the same node share one isochrone.
+3. ``scipy.sparse.csgraph.dijkstra`` computes walking distances from all
+   amenity nodes at once (in C, bounded by the walk distance), replacing one
+   pure-Python ``networkx.ego_graph`` call per amenity.
+4. Each isochrone is the convex hull of the nodes reachable within the walk
+   distance. A residential building is "covered" when its centroid lies in
+   the union of the isochrones (vectorised ``shapely.contains_xy``).
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -26,11 +32,26 @@ import geopandas as gpd
 import networkx as nx
 import numpy as np
 import pandas as pd
+import shapely
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import KDTree
-from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, mapping
+from shapely.geometry import MultiPolygon, Polygon, mapping
 from shapely.ops import unary_union
 
 logger = logging.getLogger(__name__)
+
+# 6 decimal places of a degree is ~0.1 m — far below what a map can show, and
+# it cuts the GeoJSON payload by roughly a third versus full float precision.
+COORD_DECIMALS = 6
+
+# Upper bound on the number of cells in one Dijkstra distance block
+# (rows = sources, cols = nodes). 4M float64 cells ≈ 32 MB.
+_DIJKSTRA_CELL_BUDGET = 4_000_000
+
+# Edges with zero length would be dropped by the sparse matrix, disconnecting
+# the graph; give them a negligible positive weight instead.
+_MIN_EDGE_LENGTH_M = 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -44,26 +65,118 @@ def _walk_distance_m(speed_kmh: float, minutes: int) -> float:
 
 
 def _geometry_to_geojson(geom) -> dict:
-    """Shapely geometry → GeoJSON geometry dict via shapely.mapping (fast path)."""
+    """Shapely geometry → GeoJSON geometry dict."""
     return dict(mapping(geom))
 
 
+def _round_coords(geoms: np.ndarray) -> np.ndarray:
+    """Round every coordinate of an array of geometries (vectorised)."""
+    return shapely.transform(geoms, lambda c: np.round(c, COORD_DECIMALS))
+
+
+def _is_missing(value: Any) -> bool:
+    return value is None or (isinstance(value, float) and np.isnan(value))
+
+
 # ---------------------------------------------------------------------------
-# KDTree helpers
+# Walk network (sparse-matrix representation of the street graph)
 # ---------------------------------------------------------------------------
 
 
-def _build_kdtree(graph: nx.MultiDiGraph) -> tuple[list, KDTree | None]:
-    """Build a KDTree from graph node (x, y) positions.
+@dataclass(frozen=True)
+class WalkNetwork:
+    """Street network prepared for fast shortest-path queries.
 
-    Returns:
-        (node_ids, kd_tree) — kd_tree is None when the graph has no nodes.
+    Attributes:
+        node_ids:  Original graph node ids; position ``i`` ↔ matrix index ``i``.
+        coords:    ``(n, 2)`` array of node ``(lon, lat)``.
+        adjacency: ``(n, n)`` CSR matrix of edge lengths in metres. When the
+                   source graph has parallel edges, the shortest is kept.
+        kdtree:    KD-tree over ``coords`` (``None`` for an empty network).
     """
-    node_ids = list(graph.nodes)
-    if not node_ids:
-        return node_ids, None
-    coords = np.array([(graph.nodes[n]["x"], graph.nodes[n]["y"]) for n in node_ids])
-    return node_ids, KDTree(coords)
+
+    node_ids: np.ndarray
+    coords: np.ndarray
+    adjacency: csr_matrix
+    kdtree: KDTree | None
+
+    @property
+    def n_nodes(self) -> int:
+        return len(self.node_ids)
+
+    @classmethod
+    def empty(cls) -> "WalkNetwork":
+        return cls(np.array([]), np.empty((0, 2)), csr_matrix((0, 0)), None)
+
+    @classmethod
+    def from_arrays(
+        cls,
+        node_ids: np.ndarray,
+        coords: np.ndarray,
+        src: np.ndarray,
+        dst: np.ndarray,
+        lengths: np.ndarray,
+    ) -> "WalkNetwork":
+        """Build from node arrays and edges given as *positional* indices."""
+        n = len(node_ids)
+        if n == 0:
+            return cls.empty()
+
+        src = np.asarray(src, dtype=np.int64)
+        dst = np.asarray(dst, dtype=np.int64)
+        lengths = np.maximum(np.asarray(lengths, dtype=float), _MIN_EDGE_LENGTH_M)
+
+        # A CSR constructor *sums* duplicate (row, col) entries, so collapse
+        # parallel edges to their minimum length first.
+        if len(src):
+            order = np.lexsort((lengths, dst, src))
+            src, dst, lengths = src[order], dst[order], lengths[order]
+            first = np.ones(len(src), dtype=bool)
+            first[1:] = (src[1:] != src[:-1]) | (dst[1:] != dst[:-1])
+            src, dst, lengths = src[first], dst[first], lengths[first]
+
+        adjacency = csr_matrix((lengths, (src, dst)), shape=(n, n))
+        coords = np.asarray(coords, dtype=float).reshape(n, 2)
+        return cls(np.asarray(node_ids), coords, adjacency, KDTree(coords))
+
+    @classmethod
+    def from_graph(cls, graph: nx.MultiDiGraph) -> "WalkNetwork":
+        """Build from a NetworkX graph whose nodes carry ``x``/``y`` and whose
+        edges carry ``length`` (metres). Missing lengths default to 1, matching
+        NetworkX's own weight default."""
+        node_ids = list(graph.nodes)
+        if not node_ids:
+            return cls.empty()
+        index = {nid: i for i, nid in enumerate(node_ids)}
+        coords = np.array(
+            [(graph.nodes[nid]["x"], graph.nodes[nid]["y"]) for nid in node_ids],
+            dtype=float,
+        )
+        edges = [
+            (index[u], index[v], 1.0 if length is None else float(length))
+            for u, v, length in graph.edges(data="length")
+        ]
+        if edges:
+            src, dst, lengths = (np.array(col) for col in zip(*edges))
+        else:
+            src = dst = np.array([], dtype=np.int64)
+            lengths = np.array([], dtype=float)
+        return cls.from_arrays(np.array(node_ids, dtype=object), coords, src, dst, lengths)
+
+    def index_of(self, node_id: Any) -> int | None:
+        matches = np.flatnonzero(self.node_ids == node_id)
+        return int(matches[0]) if len(matches) else None
+
+    def nearest_nodes(self, xy: np.ndarray) -> np.ndarray:
+        """Positional index of the nearest network node for each ``(x, y)`` row."""
+        if self.kdtree is None or len(xy) == 0:
+            return np.array([], dtype=np.int64)
+        _, idx = self.kdtree.query(xy)
+        return np.asarray(idx, dtype=np.int64)
+
+
+def _as_network(graph: Any) -> WalkNetwork:
+    return graph if isinstance(graph, WalkNetwork) else WalkNetwork.from_graph(graph)
 
 
 # ---------------------------------------------------------------------------
@@ -71,31 +184,126 @@ def _build_kdtree(graph: nx.MultiDiGraph) -> tuple[list, KDTree | None]:
 # ---------------------------------------------------------------------------
 
 
-def _isochrone_polygon(G: Any, center_node: int, walk_dist_m: float) -> Polygon | None:
-    """Compute the convex hull of all nodes reachable within *walk_dist_m* metres
-    from *center_node* along network edges.
+def _hull_of(coords: np.ndarray) -> Polygon | None:
+    """Convex hull of a point set, or None when it is degenerate (<3 points,
+    or colinear points whose hull is a LineString/Point)."""
+    if len(coords) < 3:
+        return None
+    hull = shapely.convex_hull(shapely.multipoints(coords))
+    return hull if isinstance(hull, Polygon) and not hull.is_empty else None
 
-    Returns None when fewer than 3 nodes are reachable (degenerate hull) or when
-    the hull degenerates to a LineString/Point (e.g. colinear nodes).
+
+def _isochrones_for_sources(
+    net: WalkNetwork, sources: np.ndarray, walk_dist_m: float
+) -> list[Polygon | None]:
+    """Isochrone polygon for each source node index (same order as *sources*).
+
+    Runs a bounded multi-source Dijkstra in blocks so the dense distance
+    matrix never exceeds ``_DIJKSTRA_CELL_BUDGET`` cells.
     """
+    if len(sources) == 0 or net.n_nodes == 0:
+        return [None] * len(sources)
+
+    block = max(1, _DIJKSTRA_CELL_BUDGET // net.n_nodes)
+    polygons: list[Polygon | None] = []
+    for start in range(0, len(sources), block):
+        chunk = sources[start:start + block]
+        dist = dijkstra(net.adjacency, directed=True, indices=chunk, limit=walk_dist_m)
+        dist = np.atleast_2d(dist)
+        for row in dist:
+            polygons.append(_hull_of(net.coords[np.isfinite(row)]))
+    return polygons
+
+
+def _isochrone_polygon(G: Any, center_node: Any, walk_dist_m: float) -> Polygon | None:
+    """Isochrone for a single graph node (kept for callers/tests that work on
+    a NetworkX graph). Returns None when the hull is degenerate."""
     try:
-        sub = nx.ego_graph(G, center_node, radius=walk_dist_m, distance="length")
-        if len(sub.nodes) < 3:
+        net = _as_network(G)
+        idx = net.index_of(center_node)
+        if idx is None:
             return None
-        node_data = np.array([(d["x"], d["y"]) for _, d in sub.nodes(data=True)])
-        hull = MultiPoint(node_data).convex_hull
-        # convex_hull of colinear points returns a LineString, not a Polygon
-        if not isinstance(hull, Polygon):
-            return None
-        return hull
-    except Exception as exc:
+        return _isochrones_for_sources(net, np.array([idx]), walk_dist_m)[0]
+    except Exception as exc:  # pragma: no cover — defensive
         logger.debug("Isochrone failed for node %s: %s", center_node, exc)
         return None
 
 
 # ---------------------------------------------------------------------------
+# GeoJSON builders
+# ---------------------------------------------------------------------------
+
+
+_OPTIONAL_AMENITY_FIELDS = ("addr:street", "opening_hours", "phone", "website")
+
+
+def _amenity_features(amenities: gpd.GeoDataFrame) -> list[dict]:
+    names = amenities["name"] if "name" in amenities.columns else pd.Series(
+        [None] * len(amenities), index=amenities.index
+    )
+    optional = {
+        field: amenities[field]
+        for field in _OPTIONAL_AMENITY_FIELDS
+        if field in amenities.columns
+    }
+    xs = np.round(amenities.geometry.x.to_numpy(), COORD_DECIMALS)
+    ys = np.round(amenities.geometry.y.to_numpy(), COORD_DECIMALS)
+
+    features = []
+    for pos, idx in enumerate(amenities.index):
+        name = names.iloc[pos]
+        props: dict[str, Any] = {
+            "amenity_id": str(idx),
+            "name": "Unknown" if _is_missing(name) or name == "" else str(name),
+        }
+        for field, column in optional.items():
+            value = column.iloc[pos]
+            if not _is_missing(value):
+                props[field] = str(value)
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [float(xs[pos]), float(ys[pos])]},
+            "properties": props,
+        })
+    return features
+
+
+def _residential_features(
+    residential: gpd.GeoDataFrame, covered: np.ndarray
+) -> list[dict]:
+    geoms = _round_coords(residential.geometry.to_numpy())
+    if "building" in residential.columns:
+        kinds = residential["building"].to_numpy()
+    else:
+        kinds = np.full(len(residential), None)
+
+    features = []
+    for geom, kind, is_covered in zip(geoms, kinds, covered):
+        features.append({
+            "type": "Feature",
+            "geometry": _geometry_to_geojson(geom),
+            "properties": {
+                "covered": bool(is_covered),
+                "building": kind if isinstance(kind, str) and kind else "residential",
+            },
+        })
+    return features
+
+
+# ---------------------------------------------------------------------------
 # Core synchronous computation
 # ---------------------------------------------------------------------------
+
+
+def _centroid_xy(residential: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]:
+    if "centroid" in residential.columns:
+        centroids = gpd.GeoSeries(residential["centroid"].to_numpy())
+        missing = centroids.isna().to_numpy()
+        if missing.any():
+            centroids[missing] = residential.geometry[missing].centroid.to_numpy()
+    else:
+        centroids = residential.geometry.centroid
+    return centroids.x.to_numpy(), centroids.y.to_numpy()
 
 
 def _compute_accessibility_sync(
@@ -108,142 +316,73 @@ def _compute_accessibility_sync(
 ) -> dict[str, Any]:
     """Compute isochrones and residential coverage (runs in a thread-pool executor).
 
-    Steps:
-      1. Build a KDTree of graph nodes.
-      2. Vectorised geom_type filter — no Python ``apply`` overhead.
-      3. Bulk-query the nearest node for every amenity in one vectorised call.
-      4. Compute isochrone polygons for each amenity and merge them.
-      5. Use GeoDataFrame.sjoin to vectorise the containment check — far faster
-         than a per-centroid Python loop.
+    ``graph`` may be a prepared :class:`WalkNetwork` (the fast path used in
+    production) or a NetworkX graph, which is converted on the fly.
 
     Returns a dict with coverage stats and GeoJSON FeatureCollections.
     """
     walk_dist_m = _walk_distance_m(walking_speed_kmh, walk_minutes)
+    net = _as_network(graph)
     logger.info(
-        "Isochrone pass: dist=%.0fm  amenities=%d  residential=%d",
-        walk_dist_m, len(amenities_gdf), len(residential_gdf),
+        "Isochrone pass: dist=%.0fm  nodes=%d  amenities=%d  residential=%d",
+        walk_dist_m, net.n_nodes, len(amenities_gdf), len(residential_gdf),
     )
 
-    # ── 1. KDTree build ───────────────────────────────────────────────────────
-    node_ids, kd_tree = _build_kdtree(graph)
-
-    # ── 2. Vectorised Point filter ────────────────────────────────────────────
-    # geom_type is a pandas Series of strings — comparison is C-level.
-    if not amenities_gdf.empty:
-        point_mask = amenities_gdf.geometry.geom_type == "Point"
-        valid_amenities = amenities_gdf[point_mask].copy()
+    # ── 1. Point amenities only ───────────────────────────────────────────────
+    if amenities_gdf.empty:
+        amenities = amenities_gdf
     else:
-        valid_amenities = amenities_gdf
+        amenities = amenities_gdf[amenities_gdf.geometry.geom_type == "Point"]
 
+    # ── 2. Snap amenities to the network, one isochrone per distinct node ─────
     isochrone_polygons: list[Polygon] = []
-    amenity_features: list[dict]      = []
+    iso_owner: list[int] = []  # positional index of the first amenity per isochrone
+    if net.n_nodes and not amenities.empty:
+        xy = np.column_stack([amenities.geometry.x, amenities.geometry.y])
+        nearest = net.nearest_nodes(xy)
+        sources, first_amenity = np.unique(nearest, return_index=True)
+        for poly, owner in zip(
+            _isochrones_for_sources(net, sources, walk_dist_m), first_amenity
+        ):
+            if poly is not None:
+                isochrone_polygons.append(poly)
+                iso_owner.append(int(owner))
 
-    # ── 3. Nearest-node bulk lookup ──────────────────────────────────────────
-    if kd_tree is not None and not valid_amenities.empty:
-        coords = np.array([[g.x, g.y] for g in valid_amenities.geometry])
-        # Single vectorised query — all amenities at once
-        _, nearest_indices = kd_tree.query(coords)
-        center_nodes = [node_ids[i] for i in nearest_indices]
+    amenity_features = _amenity_features(amenities) if not amenities.empty else []
 
-        # Pre-check which optional columns exist in the GDF to avoid AttributeError.
-        # itertuples renames columns that clash with Python builtins (e.g. 'type' → '_5');
-        # we guard every optional field with getattr so missing columns are handled cleanly.
-        has_name_col = "name" in valid_amenities.columns
-
-        # itertuples is 5–10× faster than iterrows for large frames
-        for row, center_node in zip(valid_amenities.itertuples(index=True), center_nodes):
-            idx = row.Index
-            pt: Point = row.geometry
-            try:
-                poly = _isochrone_polygon(graph, center_node, walk_dist_m)
-                if poly is not None and not poly.is_empty:
-                    isochrone_polygons.append(poly)
-
-                # Amenity GeoJSON feature — extract optional fields safely
-                name_val = getattr(row, "name", None) if has_name_col else None
-                props: dict[str, Any] = {
-                    "amenity_id": str(idx),
-                    "name": name_val if (name_val and not (isinstance(name_val, float) and np.isnan(name_val))) else "Unknown",
-                }
-                for field in ("addr:street", "opening_hours", "phone", "website"):
-                    attr = field.replace(":", "_")   # itertuples escapes colons
-                    val = getattr(row, attr, None)
-                    if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                        props[field] = str(val)
-
-                amenity_features.append({
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [pt.x, pt.y]},
-                    "properties": props,
-                })
-            except Exception as exc:
-                logger.debug("Skipping amenity %s: %s", idx, exc)
-
-    # ── 4. Merge isochrones ──────────────────────────────────────────────────
+    # ── 3. Merge isochrones and test residential coverage ─────────────────────
     merged_iso: Polygon | MultiPolygon = (
         unary_union(isochrone_polygons) if isochrone_polygons else Polygon()
     )
 
+    total_residential = len(residential_gdf)
+    if total_residential and not merged_iso.is_empty:
+        shapely.prepare(merged_iso)
+        cx, cy = _centroid_xy(residential_gdf)
+        covered = shapely.contains_xy(merged_iso, cx, cy)
+    else:
+        covered = np.zeros(total_residential, dtype=bool)
+    covered_residential = int(covered.sum())
+
+    iso_geoms = _round_coords(np.array(isochrone_polygons, dtype=object))
     iso_features = [
         {
             "type": "Feature",
-            "geometry": _geometry_to_geojson(p),
+            "geometry": _geometry_to_geojson(poly),
             "properties": {
-                "amenity_index": i,
+                "amenity_index": owner,
                 "walk_minutes": walk_minutes,
                 "walk_distance_m": round(walk_dist_m),
             },
         }
-        for i, p in enumerate(isochrone_polygons)
-        if p and not p.is_empty
+        for poly, owner in zip(iso_geoms, iso_owner)
     ]
 
-    # ── 5. Vectorised coverage check (spatial join) ──────────────────────────
-    total_residential = len(residential_gdf)
-    covered_residential = 0
-    residential_features: list[dict] = []
-
-    if total_residential > 0:
-        if not merged_iso.is_empty:
-            iso_gdf = gpd.GeoDataFrame(geometry=[merged_iso], crs="EPSG:4326")
-            centroids_gdf = gpd.GeoDataFrame(
-                {"orig_idx": range(total_residential)},
-                geometry=residential_gdf["centroid"].values,
-                crs="EPSG:4326",
-            )
-            joined = centroids_gdf.sjoin(iso_gdf, how="left", predicate="within")
-            # sjoin can produce duplicate rows when a centroid falls inside multiple
-            # isochrone sub-polygons. Drop duplicates keyed on the left-hand index
-            # (orig_idx) and reset so the mask aligns positionally with residential_gdf.
-            joined_deduped = joined[~joined.index.duplicated(keep="first")]
-            covered_mask: pd.Series = ~joined_deduped["index_right"].isna()
-            covered_mask = covered_mask.reset_index(drop=True)
-            covered_residential = int(covered_mask.sum())
-        else:
-            covered_mask = pd.Series([False] * total_residential)
-
-        # itertuples is faster than iterrows for building the GeoJSON output
-        for i, row in enumerate(residential_gdf.itertuples(index=False)):
-            is_covered = bool(covered_mask.iloc[i])
-            centroid = row.centroid if row.centroid is not None else row.geometry.centroid
-            try:
-                geom_json = _geometry_to_geojson(row.geometry)
-            except Exception:
-                geom_json = {"type": "Point", "coordinates": [centroid.x, centroid.y]}
-
-            building_val = getattr(row, "building", None) or "residential"
-            residential_features.append({
-                "type": "Feature",
-                "geometry": geom_json,
-                "properties": {
-                    "covered": is_covered,
-                    "building": building_val,
-                },
-            })
-
-    coverage_pct = (
-        covered_residential / total_residential * 100 if total_residential > 0 else 0.0
+    residential_features = (
+        _residential_features(residential_gdf, covered) if total_residential else []
     )
+
+    coverage_pct = covered_residential / total_residential * 100 if total_residential else 0.0
 
     return {
         "coverage_pct":        round(coverage_pct, 2),
