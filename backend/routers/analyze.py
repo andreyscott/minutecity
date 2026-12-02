@@ -7,8 +7,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from services.osm_service import RegionNotCoveredError, fetch_osm_data
-from services.accessibility import compute_accessibility
+from services.osm_service import RegionNotCoveredError, fetch_osm_data, fetch_osm_data_all
+from services.accessibility import compute_accessibility, compute_overview
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +29,8 @@ SUPPORTED_AMENITIES = {
 }
 
 
-class AnalyzeRequest(BaseModel):
-    """Request body for the /analyze endpoint."""
+class AreaRequest(BaseModel):
+    """Fields shared by every analysis: where, and how far people walk."""
 
     bbox: list[float] = Field(
         ...,
@@ -38,13 +38,6 @@ class AnalyzeRequest(BaseModel):
         max_length=4,
         description="Bounding box as [minLon, minLat, maxLon, maxLat]",
         examples=[[-0.1276, 51.5074, -0.0776, 51.5274]],
-    )
-    amenity: str = Field(
-        ...,
-        description=(
-            f"Amenity type. One of: {', '.join(SUPPORTED_AMENITIES.keys())}"
-        ),
-        examples=["hospital"],
     )
     walking_speed_kmh: float = Field(
         default=5.0,
@@ -79,6 +72,19 @@ class AnalyzeRequest(BaseModel):
             )
         return v
 
+
+
+class AnalyzeRequest(AreaRequest):
+    """Request body for the /analyze endpoint."""
+
+    amenity: str = Field(
+        ...,
+        description=(
+            f"Amenity type. One of: {', '.join(SUPPORTED_AMENITIES.keys())}"
+        ),
+        examples=["hospital"],
+    )
+
     @field_validator("amenity")
     @classmethod
     def validate_amenity(cls, v: str) -> str:
@@ -111,6 +117,39 @@ class AnalyzeResponse(BaseModel):
     residential_geojson: dict[str, Any]
     elapsed_ms: int = Field(..., description="Server-side processing time in milliseconds")
     cached: bool = Field(..., description="True when the OSM data was served from cache")
+
+
+class AmenityCoverage(BaseModel):
+    amenity_type: str
+    amenity_label: str
+    coverage_pct: float
+    covered_buildings: int
+    amenity_count: int
+    grade: str
+
+
+class OverviewResponse(BaseModel):
+    score: float = Field(
+        ..., description="Average share (0-100) of essential amenity types a home can reach"
+    )
+    grade: str = Field(..., description="Letter grade A-F")
+    full_access_pct: float = Field(
+        ..., description="Percentage of homes that can reach every amenity type"
+    )
+    total_residential_buildings: int
+    walk_minutes: int
+    walking_speed_kmh: float
+    amenity_types: list[str] = Field(
+        ..., description="Bit i of a building's reached_mask refers to amenity_types[i]"
+    )
+    per_amenity: list[AmenityCoverage]
+    distribution: list[int] = Field(
+        ..., description="distribution[k] = number of homes reaching exactly k amenity types"
+    )
+    amenity_geojson: dict[str, Any]
+    residential_geojson: dict[str, Any]
+    elapsed_ms: int
+    cached: bool
 
 
 # ---------------------------------------------------------------------------
@@ -235,3 +274,78 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
             status_code=500,
             detail="Analysis failed due to an internal error. Please try again.",
         )
+
+
+@router.post(
+    "/overview",
+    response_model=OverviewResponse,
+    summary="15-minute city score across all amenity types",
+    description=(
+        "Scores how many of the essential amenity types (" +
+        ", ".join(SUPPORTED_AMENITIES.values()) +
+        ") each home can reach within the walk time. Uses the same isochrone "
+        "method as /analyze, so each per-amenity coverage equals the "
+        "corresponding single-amenity score."
+    ),
+)
+async def overview(request: AreaRequest) -> OverviewResponse:
+    min_lon, min_lat, max_lon, max_lat = request.bbox
+    bbox = (min_lon, min_lat, max_lon, max_lat)
+    t_start = time.perf_counter()
+    logger.info(
+        "Overview request: bbox=[%.4f,%.4f,%.4f,%.4f] walk_minutes=%d speed=%.1f",
+        min_lon, min_lat, max_lon, max_lat, request.walk_minutes, request.walking_speed_kmh,
+    )
+
+    try:
+        osm_data, cached = await fetch_osm_data_all(bbox=bbox)
+        result = await compute_overview(
+            osm_data=osm_data,
+            walking_speed_kmh=request.walking_speed_kmh,
+            walk_minutes=request.walk_minutes,
+        )
+    except RegionNotCoveredError as exc:
+        logger.warning("Region not covered: %s", exc)
+        raise HTTPException(status_code=404, detail=str(exc))
+    except FileNotFoundError as exc:
+        logger.error("PBF data file missing: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="OSM data file not found on server. Please contact the administrator.",
+        )
+    except Exception:
+        logger.exception("Unexpected error during overview analysis")
+        raise HTTPException(
+            status_code=500,
+            detail="Analysis failed due to an internal error. Please try again.",
+        )
+
+    score = round(result["score"], 1)
+    elapsed_ms = round((time.perf_counter() - t_start) * 1000)
+    logger.info("Overview complete: score=%.1f cached=%s elapsed=%dms", score, cached, elapsed_ms)
+
+    return OverviewResponse(
+        score=score,
+        grade=_score_to_grade(score),
+        full_access_pct=round(result["full_access_pct"], 1),
+        total_residential_buildings=result["total_residential"],
+        walk_minutes=request.walk_minutes,
+        walking_speed_kmh=request.walking_speed_kmh,
+        amenity_types=result["amenity_types"],
+        per_amenity=[
+            AmenityCoverage(
+                amenity_type=item["amenity_type"],
+                amenity_label=SUPPORTED_AMENITIES[item["amenity_type"]],
+                coverage_pct=round(item["coverage_pct"], 1),
+                covered_buildings=item["covered_buildings"],
+                amenity_count=item["amenity_count"],
+                grade=_score_to_grade(round(item["coverage_pct"], 1)),
+            )
+            for item in result["per_amenity"]
+        ],
+        distribution=result["distribution"],
+        amenity_geojson=result["amenity_geojson"],
+        residential_geojson=result["residential_geojson"],
+        elapsed_ms=elapsed_ms,
+        cached=cached,
+    )

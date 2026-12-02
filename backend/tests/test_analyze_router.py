@@ -228,3 +228,56 @@ def test_regions_endpoint_lists_regions():
     res = client.get("/regions")
     assert res.status_code == 200
     assert isinstance(res.json(), list)
+
+
+# ---------------------------------------------------------------------------
+# /analyze/overview
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mock_fetch_all():
+    async def _mock_fetch_all(bbox):
+        data = _generate_mock_data(bbox, "hospital")
+        from services.osm_service import AMENITY_TAGS
+
+        return {
+            "graph": data["graph"],
+            "residential_gdf": data["residential_gdf"],
+            "amenities_by_type": {a: data["amenities_gdf"] for a in AMENITY_TAGS},
+        }, True
+
+    with patch("routers.analyze.fetch_osm_data_all", side_effect=_mock_fetch_all):
+        yield
+
+
+OVERVIEW_PAYLOAD = {k: v for k, v in VALID_PAYLOAD.items() if k != "amenity"}
+
+
+def test_overview_success(mock_fetch_all):
+    res = client.post("/analyze/overview", json=OVERVIEW_PAYLOAD)
+    assert res.status_code == 200
+    body = res.json()
+    assert 0 <= body["score"] <= 100
+    assert body["grade"] in {"A", "B", "C", "D", "F"}
+    assert body["cached"] is True
+    assert [p["amenity_type"] for p in body["per_amenity"]] == body["amenity_types"]
+    assert len(body["amenity_types"]) == 6
+    assert {p["amenity_label"] for p in body["per_amenity"]} >= {"Hospitals", "Libraries"}
+    assert sum(body["distribution"]) == body["total_residential_buildings"]
+
+
+def test_overview_rejects_bad_bbox(mock_fetch_all):
+    res = client.post("/analyze/overview", json={**OVERVIEW_PAYLOAD, "bbox": [1, 1, 0, 0]})
+    assert res.status_code == 422
+
+
+def test_overview_region_not_covered_returns_404():
+    from services.osm_service import RegionNotCoveredError
+
+    async def _raise(bbox):
+        raise RegionNotCoveredError("No OpenStreetMap data is loaded for this area.")
+
+    with patch("routers.analyze.fetch_osm_data_all", side_effect=_raise):
+        res = client.post("/analyze/overview", json=OVERVIEW_PAYLOAD)
+    assert res.status_code == 404

@@ -9,7 +9,13 @@
  *   - checkHealth returning true/false
  */
 
-import { analyzeCity, checkHealth, ApiRequestError, AnalyzeRequest } from "../lib/api";
+import {
+  analyzeCity,
+  analyzeOverview,
+  checkHealth,
+  ApiRequestError,
+  AnalyzeRequest,
+} from "../lib/api";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -191,5 +197,36 @@ describe("ApiRequestError", () => {
     expect(err.message).toBe("Resource not found");
     expect(err.name).toBe("ApiRequestError");
     expect(err).toBeInstanceOf(Error);
+  });
+});
+
+// ─── analyzeOverview ──────────────────────────────────────────────────────────
+
+const OVERVIEW_REQUEST = {
+  bbox: VALID_REQUEST.bbox,
+  walk_minutes: VALID_REQUEST.walk_minutes,
+  walking_speed_kmh: VALID_REQUEST.walking_speed_kmh,
+};
+
+describe("analyzeOverview", () => {
+  it("posts to /analyze/overview without an amenity field", async () => {
+    const overview = { score: 27.1, grade: "F", amenity_types: ["hospital"] };
+    (global.fetch as jest.Mock).mockResolvedValueOnce(mockResponse(overview, 200));
+
+    const result = await analyzeOverview(OVERVIEW_REQUEST);
+
+    expect(result).toEqual(overview);
+    const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(url).toMatch(/\/analyze\/overview$/);
+    expect(JSON.parse(init.body)).not.toHaveProperty("amenity");
+  });
+
+  it("throws ApiRequestError on 404 for an uncovered region", async () => {
+    (global.fetch as jest.Mock).mockResolvedValueOnce(
+      mockResponse({ detail: "No OpenStreetMap data is loaded for this area." }, 404)
+    );
+
+    await expect(analyzeOverview(OVERVIEW_REQUEST)).rejects.toMatchObject({ status: 404 });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });

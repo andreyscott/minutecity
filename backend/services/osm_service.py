@@ -485,6 +485,21 @@ async def fetch_osm_data(bbox: BBox, amenity: str) -> tuple[dict[str, Any], bool
     }, cached
 
 
+async def fetch_osm_data_all(bbox: BBox) -> tuple[dict[str, Any], bool]:
+    """Like :func:`fetch_osm_data`, but with amenities for every supported type.
+
+    Returns:
+        (osm_data, cached) where osm_data has ``graph``, ``residential_gdf`` and
+        ``amenities_by_type`` ({amenity: GeoDataFrame}, in AMENITY_TAGS order).
+    """
+    area, cached = await get_area(bbox)
+    return {
+        "graph": area.network,
+        "amenities_by_type": {a: area.amenities(a, bbox) for a in AMENITY_TAGS},
+        "residential_gdf": area.residential(bbox),
+    }, cached
+
+
 async def prewarm(bboxes: list[BBox]) -> None:
     """Load each bbox into the cache (from disk if possible), one at a time."""
     for bbox in bboxes:
