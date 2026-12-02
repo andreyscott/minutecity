@@ -36,6 +36,7 @@ export const PRESET_CITIES = [
 export type PresetCity = (typeof PRESET_CITIES)[number];
 
 export const AMENITY_OPTIONS = [
+  { value: "all", label: "⭐ All essentials", description: "15-minute city score across every amenity type" },
   { value: "hospital", label: "🏥 Hospitals", description: "Hospitals and clinics" },
   { value: "school", label: "🏫 Schools", description: "Schools, universities, colleges" },
   { value: "pharmacy", label: "💊 Pharmacies", description: "Pharmacies and chemists" },
@@ -43,6 +44,43 @@ export const AMENITY_OPTIONS = [
   { value: "park", label: "🌳 Parks", description: "Parks, gardens, nature reserves" },
   { value: "library", label: "📚 Libraries", description: "Public libraries" },
 ] as const;
+
+/** Short name and map colour for each amenity type (used by the overview). */
+export const AMENITY_META: Record<string, { short: string; icon: string; color: string }> = {
+  hospital:    { short: "Hospital",    icon: "🏥", color: "#f472b6" },
+  school:      { short: "School",      icon: "🏫", color: "#facc15" },
+  pharmacy:    { short: "Pharmacy",    icon: "💊", color: "#34d399" },
+  supermarket: { short: "Supermarket", icon: "🛒", color: "#fb923c" },
+  park:        { short: "Park",        icon: "🌳", color: "#4ade80" },
+  library:     { short: "Library",     icon: "📚", color: "#a78bfa" },
+};
+
+/**
+ * Colour ramp for "how many essentials can this home reach":
+ * index = number reached (0 … 6), red → green.
+ */
+export const REACH_COLORS = [
+  "#ef4444", "#f97316", "#f59e0b", "#eab308", "#a3e635", "#4ade80", "#22c55e",
+];
+
+export function reachColor(reached: number, total: number): string {
+  if (total <= 0) return REACH_COLORS[0];
+  const idx = Math.round((reached / total) * (REACH_COLORS.length - 1));
+  return REACH_COLORS[Math.max(0, Math.min(REACH_COLORS.length - 1, idx))];
+}
+
+/** Amenity types whose bit is *not* set in a building's reached_mask. */
+export function missingTypes(mask: number, types: string[]): string[] {
+  return types.filter((_, bit) => (mask & (1 << bit)) === 0);
+}
+
+export function overviewDescription(score: number, fullAccessPct: number): string {
+  const full = `${fullAccessPct.toFixed(0)}% of homes reach every essential on foot.`;
+  if (score >= 90) return `Excellent — a true 15-minute city. ${full}`;
+  if (score >= 70) return `Good coverage, with some gaps. ${full}`;
+  if (score >= 50) return `Mixed — most homes miss several essentials. ${full}`;
+  return `Car-dependent — most essentials are out of walking reach. ${full}`;
+}
 
 export function gradeColor(grade: string): string {
   switch (grade) {

@@ -374,3 +374,73 @@ def test_compute_accessibility_accepts_prebuilt_network():
         data["amenities_gdf"], data["residential_gdf"], 5.0, 15, bbox,
     )
     assert from_graph == from_net
+
+
+# ---------------------------------------------------------------------------
+# _compute_overview_sync — all amenity types at once
+# ---------------------------------------------------------------------------
+
+
+def _overview_inputs():
+    bbox = (-0.1126, 51.5027, -0.0926, 51.5227)
+    data = _generate_mock_data(bbox, "hospital")
+    empty = data["amenities_gdf"].iloc[0:0]
+    by_type = {
+        "hospital": data["amenities_gdf"],          # reaches the centre building
+        "school": data["amenities_gdf"].iloc[[0]],  # centre amenity only
+        "library": empty,                           # nothing nearby
+    }
+    return bbox, data, by_type
+
+
+def test_overview_per_type_matches_single_analysis():
+    from services.accessibility import _compute_overview_sync
+
+    bbox, data, by_type = _overview_inputs()
+    overview = _compute_overview_sync(data["graph"], by_type, data["residential_gdf"], 5.0, 15)
+
+    for item in overview["per_amenity"]:
+        single = _compute_accessibility_sync(
+            data["graph"], by_type[item["amenity_type"]], data["residential_gdf"], 5.0, 15, bbox
+        )
+        assert item["coverage_pct"] == single["coverage_pct"]
+        assert item["covered_buildings"] == single["covered_residential"]
+
+
+def test_overview_score_distribution_and_masks_are_consistent():
+    from services.accessibility import _compute_overview_sync
+
+    _, data, by_type = _overview_inputs()
+    out = _compute_overview_sync(data["graph"], by_type, data["residential_gdf"], 5.0, 15)
+    n_types = len(by_type)
+    features = out["residential_geojson"]["features"]
+
+    assert out["amenity_types"] == list(by_type)
+    assert sum(out["distribution"]) == out["total_residential"] == len(features)
+    assert len(out["distribution"]) == n_types + 1
+
+    reached = [f["properties"]["reached"] for f in features]
+    for f in features:
+        assert bin(f["properties"]["reached_mask"]).count("1") == f["properties"]["reached"]
+    assert out["score"] == round(sum(reached) / (len(reached) * n_types) * 100, 2)
+    # The library type is empty, so nobody can reach all three.
+    assert out["full_access_pct"] == 0.0
+    assert all(f["properties"]["reached_mask"] & 0b100 == 0 for f in features)
+
+
+def test_overview_tags_amenity_features_with_type():
+    from services.accessibility import _compute_overview_sync
+
+    _, data, by_type = _overview_inputs()
+    out = _compute_overview_sync(data["graph"], by_type, data["residential_gdf"], 5.0, 15)
+    types = [f["properties"]["amenity_type"] for f in out["amenity_geojson"]["features"]]
+    assert types.count("hospital") == 2 and types.count("school") == 1
+
+
+def test_overview_with_no_residential():
+    from services.accessibility import _compute_overview_sync
+
+    _, data, by_type = _overview_inputs()
+    empty_res = data["residential_gdf"].iloc[0:0]
+    out = _compute_overview_sync(data["graph"], by_type, empty_res, 5.0, 15)
+    assert out["score"] == 0.0 and out["distribution"] == [0, 0, 0, 0]

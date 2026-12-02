@@ -2,10 +2,17 @@
 
 import { useState, useCallback, useRef, useEffect } from "react";
 import dynamic from "next/dynamic";
-import { analyzeCity, AnalyzeResponse, AmenityType, isAbortError } from "@/lib/api";
+import {
+  analyzeCity,
+  analyzeOverview,
+  AnalysisChoice,
+  AnalysisResult,
+  isAbortError,
+} from "@/lib/api";
 import { PRESET_CITIES, PresetCity } from "@/lib/utils";
 import ControlPanel from "@/components/ControlPanel";
 import ScoreCard from "@/components/ScoreCard";
+import OverviewCard from "@/components/OverviewCard";
 import { AlertTriangle, X } from "lucide-react";
 
 // Dynamically import MapView to avoid SSR issues with mapbox-gl
@@ -26,7 +33,7 @@ const LOADING_STEPS = [
 ];
 
 export default function Home() {
-  const [result, setResult] = useState<AnalyzeResponse | null>(null);
+  const [result, setResult] = useState<AnalysisResult | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +48,7 @@ export default function Home() {
   const stepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // The in-flight request, so a newer analysis (or unmount) can cancel it.
   const abortRef = useRef<AbortController | null>(null);
-  const resultCacheRef = useRef(new Map<string, AnalyzeResponse>());
+  const resultCacheRef = useRef(new Map<string, AnalysisResult>());
 
   useEffect(() => {
     return () => {
@@ -62,7 +69,7 @@ export default function Home() {
       walkMinutes,
     }: {
       city: PresetCity;
-      amenity: AmenityType;
+      amenity: AnalysisChoice;
       walkMinutes: number;
     }) => {
       const request = {
@@ -112,7 +119,14 @@ export default function Home() {
       }, 3000);
 
       try {
-        const data = await analyzeCity(request, { signal: controller.signal });
+        const { amenity: choice, ...area } = request;
+        const data: AnalysisResult =
+          choice === "all"
+            ? { kind: "overview", data: await analyzeOverview(area, { signal: controller.signal }) }
+            : {
+                kind: "single",
+                data: await analyzeCity({ ...area, amenity: choice }, { signal: controller.signal }),
+              };
         cache.set(cacheKey, data);
         if (cache.size > RESULT_CACHE_SIZE) {
           cache.delete(cache.keys().next().value as string);
@@ -202,7 +216,11 @@ export default function Home() {
             >
               <X size={16} />
             </button>
-            <ScoreCard result={result} />
+            {result.kind === "overview" ? (
+              <OverviewCard result={result.data} />
+            ) : (
+              <ScoreCard result={result.data} />
+            )}
           </div>
         )}
 
@@ -217,7 +235,7 @@ export default function Home() {
               boxShadow: "0 4px 20px hsl(199 89% 48% / 0.4)",
             }}
           >
-            📊 View Results ({result.score.toFixed(0)}/100)
+            📊 View Results ({result.data.score.toFixed(0)}/100)
           </button>
         )}
       </div>

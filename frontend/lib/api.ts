@@ -85,6 +85,47 @@ export interface AnalyzeResponse {
   cached?: boolean;
 }
 
+/** What the user can pick: one amenity type, or all of them at once. */
+export type AnalysisChoice = AmenityType | "all";
+
+export type OverviewRequest = Omit<AnalyzeRequest, "amenity">;
+
+export interface AmenityCoverage {
+  amenity_type: AmenityType;
+  amenity_label: string;
+  coverage_pct: number;
+  covered_buildings: number;
+  amenity_count: number;
+  grade: AnalyzeResponse["grade"];
+}
+
+export interface OverviewResponse {
+  /** Average share (0–100) of the amenity types a home can reach. */
+  score: number;
+  grade: AnalyzeResponse["grade"];
+  /** Percentage of homes that can reach every amenity type. */
+  full_access_pct: number;
+  total_residential_buildings: number;
+  walk_minutes: number;
+  walking_speed_kmh: number;
+  /** Bit i of a building's `reached_mask` refers to `amenity_types[i]`. */
+  amenity_types: AmenityType[];
+  per_amenity: AmenityCoverage[];
+  /** distribution[k] = number of homes reaching exactly k amenity types. */
+  distribution: number[];
+  /** Points with an `amenity_type` property. */
+  amenity_geojson: GeoJSON.FeatureCollection;
+  /** Buildings with `reached` (count) and `reached_mask` (bitmask) properties. */
+  residential_geojson: GeoJSON.FeatureCollection;
+  elapsed_ms?: number;
+  cached?: boolean;
+}
+
+/** Either kind of result, tagged so components can tell them apart. */
+export type AnalysisResult =
+  | { kind: "single"; data: AnalyzeResponse }
+  | { kind: "overview"; data: OverviewResponse };
+
 // ─── Error class ──────────────────────────────────────────────────────────────
 
 /** Thrown when the API returns a non-2xx response. */
@@ -164,24 +205,41 @@ export async function analyzeCity(
   req: AnalyzeRequest,
   options: { signal?: AbortSignal } = {}
 ): Promise<AnalyzeResponse> {
+  return postAnalysis<AnalyzeResponse>("/analyze", req, options.signal);
+}
+
+/**
+ * Score a bounding box across every amenity type at once (the
+ * "15-minute city score").
+ *
+ * @throws `ApiRequestError` if the server returns a non-2xx status.
+ */
+export async function analyzeOverview(
+  req: OverviewRequest,
+  options: { signal?: AbortSignal } = {}
+): Promise<OverviewResponse> {
+  return postAnalysis<OverviewResponse>("/analyze/overview", req, options.signal);
+}
+
+async function postAnalysis<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetchWithRetry(
-    `${API_BASE}/analyze`,
+    `${API_BASE}${path}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(req),
+      body: JSON.stringify(body),
       // 5 min ceiling — a cold parse of a new area takes ~1 min; cached areas
-      // return in about a second. `options.signal` lets callers cancel.
-      signal: anySignal(abortSignalTimeout(300_000), options.signal),
+      // return in about a second. `signal` lets callers cancel.
+      signal: anySignal(abortSignalTimeout(300_000), signal),
     }
   );
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: `HTTP ${res.status}: ${res.statusText}` }));
-    throw new ApiRequestError(res.status, body.detail ?? "Analysis failed");
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}: ${res.statusText}` }));
+    throw new ApiRequestError(res.status, err.detail ?? "Analysis failed");
   }
 
-  return res.json() as Promise<AnalyzeResponse>;
+  return res.json() as Promise<T>;
 }
 
 /**

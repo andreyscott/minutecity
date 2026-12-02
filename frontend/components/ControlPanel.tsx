@@ -1,14 +1,14 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { AmenityType } from "@/lib/api";
+import { AnalysisChoice } from "@/lib/api";
 import { PRESET_CITIES, AMENITY_OPTIONS, cn, PresetCity } from "@/lib/utils";
 import { MapPin, Zap, Info, ChevronDown } from "lucide-react";
 
 interface ControlPanelProps {
   onAnalyze: (params: {
     city: PresetCity;
-    amenity: AmenityType;
+    amenity: AnalysisChoice;
     walkMinutes: number;
   }) => void;
   isLoading: boolean;
@@ -23,7 +23,7 @@ export default function ControlPanel({
   hasResult,
 }: ControlPanelProps) {
   const [selectedCity, setSelectedCity] = useState<PresetCity>(PRESET_CITIES[0]);
-  const [selectedAmenity, setSelectedAmenity] = useState<AmenityType>("hospital");
+  const [selectedAmenity, setSelectedAmenity] = useState<AnalysisChoice>("all");
   const [walkMinutes, setWalkMinutes] = useState(15);
   const [cityOpen, setCityOpen] = useState(false);
   const [amenityOpen, setAmenityOpen] = useState(false);
@@ -207,7 +207,7 @@ export default function ControlPanel({
                     key={option.value}
                     id={`amenity-${option.value}`}
                     onClick={() => {
-                      setSelectedAmenity(option.value as AmenityType);
+                      setSelectedAmenity(option.value as AnalysisChoice);
                       setAmenityOpen(false);
                     }}
                     className="w-full text-left px-3 py-2.5 transition-colors"
@@ -273,10 +273,20 @@ export default function ControlPanel({
         >
           <Info size={14} className="shrink-0 mt-0.5" style={{ color: "hsl(199 89% 48%)" }} />
           <p className="text-xs leading-relaxed" style={{ color: "hsl(215 25% 70%)" }}>
-            The score shows what percentage of residential buildings fall within a{" "}
-            <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>{" "}
-            of any {AMENITY_OPTIONS.find(a => a.value === selectedAmenity)?.label.split(" ")[1]?.toLowerCase() ?? "amenity"}.
-            Data is parsed locally from an OSM file.
+            {selectedAmenity === "all" ? (
+              <>
+                The score shows how many of the six essentials the average home can reach within a{" "}
+                <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>.
+                {" "}100 means every home reaches all of them.
+              </>
+            ) : (
+              <>
+                The score shows what percentage of residential buildings fall within a{" "}
+                <strong style={{ color: "hsl(215 25% 88%)" }}>{walkMinutes}-minute walk</strong>{" "}
+                of any {AMENITY_OPTIONS.find(a => a.value === selectedAmenity)?.label.split(" ")[1]?.toLowerCase() ?? "amenity"}.
+              </>
+            )}
+            {" "}Data comes from OpenStreetMap.
           </p>
         </div>
 

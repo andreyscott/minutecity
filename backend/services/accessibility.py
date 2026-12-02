@@ -306,6 +306,61 @@ def _centroid_xy(residential: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray]
     return centroids.x.to_numpy(), centroids.y.to_numpy()
 
 
+@dataclass
+class _Coverage:
+    """Isochrones and per-building coverage for one amenity type."""
+
+    amenities: gpd.GeoDataFrame       # point amenities actually used
+    polygons: list[Polygon]           # one isochrone per distinct snapped node
+    owners: list[int]                 # positional index of the first amenity per polygon
+    covered: np.ndarray               # bool per residential building
+
+
+def _coverage(
+    net: WalkNetwork,
+    amenities_gdf: gpd.GeoDataFrame,
+    residential_gdf: gpd.GeoDataFrame,
+    walk_dist_m: float,
+    centroid_xy: tuple[np.ndarray, np.ndarray] | None = None,
+) -> _Coverage:
+    """Which residential buildings lie within *walk_dist_m* of an amenity.
+
+    A building is covered when its centroid lies in the union of the
+    amenities' isochrones. *centroid_xy* can be passed in to reuse centroids
+    across several amenity types.
+    """
+    # 1. Point amenities only
+    if amenities_gdf.empty:
+        amenities = amenities_gdf
+    else:
+        amenities = amenities_gdf[amenities_gdf.geometry.geom_type == "Point"]
+
+    # 2. Snap amenities to the network, one isochrone per distinct node
+    polygons: list[Polygon] = []
+    owners: list[int] = []
+    if net.n_nodes and not amenities.empty:
+        xy = np.column_stack([amenities.geometry.x, amenities.geometry.y])
+        nearest = net.nearest_nodes(xy)
+        sources, first_amenity = np.unique(nearest, return_index=True)
+        for poly, owner in zip(
+            _isochrones_for_sources(net, sources, walk_dist_m), first_amenity
+        ):
+            if poly is not None:
+                polygons.append(poly)
+                owners.append(int(owner))
+
+    # 3. Union the isochrones and test residential centroids
+    total = len(residential_gdf)
+    if total and polygons:
+        merged = unary_union(polygons)
+        shapely.prepare(merged)
+        cx, cy = centroid_xy if centroid_xy is not None else _centroid_xy(residential_gdf)
+        covered = np.asarray(shapely.contains_xy(merged, cx, cy), dtype=bool)
+    else:
+        covered = np.zeros(total, dtype=bool)
+    return _Coverage(amenities, polygons, owners, covered)
+
+
 def _compute_accessibility_sync(
     graph: Any,
     amenities_gdf: gpd.GeoDataFrame,
@@ -328,43 +383,10 @@ def _compute_accessibility_sync(
         walk_dist_m, net.n_nodes, len(amenities_gdf), len(residential_gdf),
     )
 
-    # ── 1. Point amenities only ───────────────────────────────────────────────
-    if amenities_gdf.empty:
-        amenities = amenities_gdf
-    else:
-        amenities = amenities_gdf[amenities_gdf.geometry.geom_type == "Point"]
+    cov = _coverage(net, amenities_gdf, residential_gdf, walk_dist_m)
+    amenity_features = _amenity_features(cov.amenities) if not cov.amenities.empty else []
 
-    # ── 2. Snap amenities to the network, one isochrone per distinct node ─────
-    isochrone_polygons: list[Polygon] = []
-    iso_owner: list[int] = []  # positional index of the first amenity per isochrone
-    if net.n_nodes and not amenities.empty:
-        xy = np.column_stack([amenities.geometry.x, amenities.geometry.y])
-        nearest = net.nearest_nodes(xy)
-        sources, first_amenity = np.unique(nearest, return_index=True)
-        for poly, owner in zip(
-            _isochrones_for_sources(net, sources, walk_dist_m), first_amenity
-        ):
-            if poly is not None:
-                isochrone_polygons.append(poly)
-                iso_owner.append(int(owner))
-
-    amenity_features = _amenity_features(amenities) if not amenities.empty else []
-
-    # ── 3. Merge isochrones and test residential coverage ─────────────────────
-    merged_iso: Polygon | MultiPolygon = (
-        unary_union(isochrone_polygons) if isochrone_polygons else Polygon()
-    )
-
-    total_residential = len(residential_gdf)
-    if total_residential and not merged_iso.is_empty:
-        shapely.prepare(merged_iso)
-        cx, cy = _centroid_xy(residential_gdf)
-        covered = shapely.contains_xy(merged_iso, cx, cy)
-    else:
-        covered = np.zeros(total_residential, dtype=bool)
-    covered_residential = int(covered.sum())
-
-    iso_geoms = _round_coords(np.array(isochrone_polygons, dtype=object))
+    iso_geoms = _round_coords(np.array(cov.polygons, dtype=object))
     iso_features = [
         {
             "type": "Feature",
@@ -375,13 +397,14 @@ def _compute_accessibility_sync(
                 "walk_distance_m": round(walk_dist_m),
             },
         }
-        for poly, owner in zip(iso_geoms, iso_owner)
+        for poly, owner in zip(iso_geoms, cov.owners)
     ]
 
+    total_residential = len(residential_gdf)
+    covered_residential = int(cov.covered.sum())
     residential_features = (
-        _residential_features(residential_gdf, covered) if total_residential else []
+        _residential_features(residential_gdf, cov.covered) if total_residential else []
     )
-
     coverage_pct = covered_residential / total_residential * 100 if total_residential else 0.0
 
     return {
@@ -390,6 +413,89 @@ def _compute_accessibility_sync(
         "covered_residential": covered_residential,
         "amenity_count":       len(amenity_features),
         "isochrone_geojson":   {"type": "FeatureCollection", "features": iso_features},
+        "amenity_geojson":     {"type": "FeatureCollection", "features": amenity_features},
+        "residential_geojson": {"type": "FeatureCollection", "features": residential_features},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Overview: every amenity type at once ("15-minute city score")
+# ---------------------------------------------------------------------------
+
+
+def _compute_overview_sync(
+    graph: Any,
+    amenities_by_type: dict[str, gpd.GeoDataFrame],
+    residential_gdf: gpd.GeoDataFrame,
+    walking_speed_kmh: float,
+    walk_minutes: int,
+) -> dict[str, Any]:
+    """Score how many of the essential amenity types each home can reach.
+
+    The order of *amenities_by_type* defines bit ``i`` of each building's
+    ``reached_mask`` (bit set when amenity type ``i`` is within reach).
+
+    Returns:
+        score / full_access_pct, per-type coverage, a histogram of homes by
+        number of types reached, and GeoJSON for buildings and amenities.
+    """
+    walk_dist_m = _walk_distance_m(walking_speed_kmh, walk_minutes)
+    net = _as_network(graph)
+    types = list(amenities_by_type)
+    n_types = len(types)
+    total = len(residential_gdf)
+    centroid_xy = _centroid_xy(residential_gdf) if total else None
+
+    reached_mask = np.zeros(total, dtype=np.int64)
+    per_type: list[dict[str, Any]] = []
+    amenity_features: list[dict] = []
+    for bit, amenity_type in enumerate(types):
+        cov = _coverage(
+            net, amenities_by_type[amenity_type], residential_gdf, walk_dist_m, centroid_xy
+        )
+        reached_mask |= cov.covered.astype(np.int64) << bit
+        covered = int(cov.covered.sum())
+        per_type.append({
+            "amenity_type": amenity_type,
+            "coverage_pct": round(covered / total * 100, 2) if total else 0.0,
+            "covered_buildings": covered,
+            "amenity_count": len(cov.amenities),
+        })
+        if not cov.amenities.empty:
+            for feature in _amenity_features(cov.amenities):
+                feature["properties"]["amenity_type"] = amenity_type
+                amenity_features.append(feature)
+
+    reached_count = np.zeros(total, dtype=np.int64)
+    for bit in range(n_types):
+        reached_count += (reached_mask >> bit) & 1
+
+    if total and n_types:
+        distribution = np.bincount(reached_count, minlength=n_types + 1).tolist()
+        # Score: the average share of essential types a home can reach on foot.
+        score = float(reached_count.mean() / n_types * 100)
+        full_access_pct = float((reached_count == n_types).mean() * 100)
+    else:
+        distribution = [0] * (n_types + 1)
+        score = full_access_pct = 0.0
+
+    residential_features: list[dict] = []
+    if total:
+        geoms = _round_coords(residential_gdf.geometry.to_numpy())
+        for geom, count, mask in zip(geoms, reached_count, reached_mask):
+            residential_features.append({
+                "type": "Feature",
+                "geometry": _geometry_to_geojson(geom),
+                "properties": {"reached": int(count), "reached_mask": int(mask)},
+            })
+
+    return {
+        "score":               round(score, 2),
+        "full_access_pct":     round(full_access_pct, 2),
+        "total_residential":   total,
+        "amenity_types":       types,
+        "per_amenity":         per_type,
+        "distribution":        distribution,
         "amenity_geojson":     {"type": "FeatureCollection", "features": amenity_features},
         "residential_geojson": {"type": "FeatureCollection", "features": residential_features},
     }
@@ -419,5 +525,25 @@ async def compute_accessibility(
             walking_speed_kmh,
             walk_minutes,
             bbox,
+        ),
+    )
+
+
+async def compute_overview(
+    osm_data: dict[str, Any],
+    walking_speed_kmh: float,
+    walk_minutes: int,
+) -> dict[str, Any]:
+    """Async wrapper for :func:`_compute_overview_sync`."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        partial(
+            _compute_overview_sync,
+            osm_data["graph"],
+            osm_data["amenities_by_type"],
+            osm_data["residential_gdf"],
+            walking_speed_kmh,
+            walk_minutes,
         ),
     )
