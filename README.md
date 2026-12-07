@@ -7,6 +7,8 @@
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688.svg)](https://fastapi.tiangolo.com/)
 [![Next.js](https://img.shields.io/badge/Frontend-Next.js_14-black.svg)](https://nextjs.org/)
 
+**15-Minute City Community Analyzer** is an open-source web app that scores how walkable any neighborhood is. It uses OpenStreetMap data to compute 15-minute walking isochrones around essential amenities (hospitals, schools, pharmacies, supermarkets, parks, libraries). It then shows the share of residential buildings within reach as a 0–100 score and letter grade on an interactive map. Built with FastAPI + OSMnx on the backend and Next.js + Mapbox GL on the frontend.
+
 ---
 
 ## 🌍 What is a 15-Minute City?
